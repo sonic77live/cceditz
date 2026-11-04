@@ -49,7 +49,10 @@ export type Project = {
 	tracks: Track[];
 };
 
-export const newProject = (name: string): Project => ({
+export const projectDuration = (project: Project) =>
+	Math.max(0, ...project.tracks.flatMap((t) => t.clips.map((c) => c.startSec + c.durationSec)));
+
+export const newProject =(name: string): Project => ({
 	id: crypto.randomUUID(),
 	name,
 	createdAt: Date.now(),

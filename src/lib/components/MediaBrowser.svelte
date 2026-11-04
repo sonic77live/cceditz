@@ -1,22 +1,16 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { drag, loadUrls, urls } from '#lib/media.svelte.ts';
 	import { assetKey, saveProject } from '#lib/storage.ts';
 	import type { Asset, Project } from '#lib/types.ts';
-	import { get, set } from 'idb-keyval';
+	import { set } from 'idb-keyval';
 
 	let { project }: { project: Project } = $props();
 
-	let urls = $state<Record<string, string>>({});
 	let dragging = $state(false);
 
-	// Load the stored files of existing assets as object URLs.
 	onMount(() => {
-		for (const asset of project.assets) {
-			get<Blob>(assetKey(asset.id)).then((blob) => {
-				if (blob) urls[asset.id] = URL.createObjectURL(blob);
-			});
-		}
-		return () => Object.values(urls).forEach(URL.revokeObjectURL);
+		loadUrls(project.assets);
 	});
 
 	/** Reads duration / size from the file itself. */
@@ -106,7 +100,16 @@
 
 	<ul class="grid grid-cols-2 gap-2 overflow-y-auto">
 		{#each project.assets as asset (asset.id)}
-			<li class="overflow-hidden rounded-lg bg-raised" title={asset.name}>
+			<li
+				class="cursor-grab overflow-hidden rounded-lg bg-raised"
+				title={asset.name}
+				draggable="true"
+				ondragstart={(e) => {
+					e.dataTransfer?.setData('application/x-asset', asset.id);
+					drag.assetId = asset.id;
+				}}
+				ondragend={() => (drag.assetId = undefined)}
+			>
 				<div
 					role="presentation"
 					class="relative grid aspect-video place-items-center bg-black"
