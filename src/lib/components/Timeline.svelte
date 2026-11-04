@@ -2,19 +2,25 @@
 	import { tick, untrack } from 'svelte';
 	import { drag } from '#lib/media.svelte.ts';
 	import { saveProject } from '#lib/storage.ts';
-	import { projectDuration, type Asset, type Clip, type Project } from '#lib/types.ts';
+	import { keyTimes, shiftKeys, splitKeys } from '#lib/animation.ts';
+	import { floorToFrame, snapToFrame, timecode } from '#lib/frames.ts';
+	import { defaultTransform, projectDuration, type Asset, type Clip, type Project } from '#lib/types.ts';
 
-	let { project, time = $bindable() }: { project: Project; time: number } = $props();
+	let {
+		project,
+		time = $bindable(),
+		selectedId = $bindable()
+	}: { project: Project; time: number; selectedId?: string } = $props();
 
 	const LANE = 44; // lane height (40) + gap (4)
-	const MIN_LENGTH = 0.1;
+	const MIN_LENGTH = $derived(1 / project.fps); // one frame
+	const toFrame = (sec: number) => snapToFrame(sec, project.fps);
 	const SNAP_PX = 8;
 
 	let pxPerSec = $state(80);
 	let viewWidth = $state(0);
 	let scroller: HTMLElement;
 	let lanesEl: HTMLElement;
-	let selectedId = $state<string>();
 	let ghost = $state<{ lane: number; startSec: number; durationSec: number }>();
 	let snapLine = $state<number>(); // second of the guide line shown while a clip is snapped
 
@@ -33,7 +39,7 @@
 	const assetOf = (clip: Clip) =>
 		clip.type === 'media' ? project.assets.find((a) => a.id === clip.assetId) : undefined;
 	const lengthOf = (asset: Asset) =>
-		asset.durationSec && isFinite(asset.durationSec) ? asset.durationSec : 5;
+		asset.durationSec && isFinite(asset.durationSec) ? floorToFrame(asset.durationSec, project.fps) : 5;
 	/** How long a clip may get: video/audio can't run past the end of their file. */
 	const maxLength = (clip: Clip) => {
 		const asset = assetOf(clip);
@@ -128,8 +134,8 @@
 	function scrub(e: PointerEvent) {
 		const ruler = e.currentTarget as HTMLElement;
 		ruler.setPointerCapture(e.pointerId);
-		time = timeAt(e.clientX, ruler);
-		ruler.onpointermove = (ev) => (time = timeAt(ev.clientX, ruler));
+		time = toFrame(timeAt(e.clientX, ruler));
+		ruler.onpointermove = (ev) => (time = toFrame(timeAt(ev.clientX, ruler)));
 		ruler.onpointerup = () => (ruler.onpointermove = ruler.onpointerup = null);
 	}
 
@@ -138,7 +144,7 @@
 		selectedId = clip.id;
 		const startSec = clip.startSec;
 		startDrag(e, (dx, ev) => {
-			const want = Math.max(0, snapClip(startSec + dx, clip.durationSec, clip.id));
+			const want = Math.max(0, toFrame(snapClip(startSec + dx, clip.durationSec, clip.id)));
 			const from = project.tracks.findIndex((t) => t.clips.some((c) => c.id === clip.id));
 			// Land in the nearest free spot; if the lane under the pointer has no room, stay in the current one.
 			let to = laneAt(ev.clientY);
@@ -162,7 +168,7 @@
 		const { nextStart } = neighbours(clip);
 		startDrag(e, (dx) => {
 			const end = nearest(startSec + durationSec + dx, clip.id) ?? startSec + durationSec + dx;
-			clip.durationSec = Math.min(maxLength(clip), nextStart - startSec, Math.max(MIN_LENGTH, end - startSec));
+			clip.durationSec = toFrame(Math.min(maxLength(clip), nextStart - startSec, Math.max(MIN_LENGTH, end - startSec)));
 			snapLine = touching(clip.startSec, clip.durationSec, clip.id);
 		});
 	}
@@ -175,11 +181,15 @@
 		const sourceIn = clip.type === 'media' ? clip.sourceInSec : 0;
 		const canExtend = clip.type === 'media' && assetOf(clip)?.kind !== 'image';
 		const { prevEnd } = neighbours(clip);
+		let shifted = startSec; // keyframes stay on the same picture content when the start moves
 		startDrag(e, (dx) => {
 			let start = nearest(startSec + dx, clip.id) ?? startSec + dx;
 			start = Math.min(endSec - MIN_LENGTH, Math.max(prevEnd, start));
 			if (canExtend) start = Math.max(start, startSec - sourceIn); // can't start before the source file does
+			start = toFrame(start);
 			clip.startSec = start;
+			shiftKeys(clip.transform, shifted - start);
+			shifted = start;
 			clip.durationSec = endSec - start;
 			if (clip.type === 'media' && canExtend) clip.sourceInSec = sourceIn + (start - startSec);
 			snapLine = touching(clip.startSec, clip.durationSec, clip.id);
@@ -194,7 +204,7 @@
 		if (!asset) return;
 		const durationSec = lengthOf(asset);
 		const lane = laneAt(e.clientY);
-		const startSec = fit(lane, Math.max(0, snapClip(timeAt(e.clientX, lanesEl), durationSec)), durationSec);
+		const startSec = fit(lane, Math.max(0, toFrame(snapClip(timeAt(e.clientX, lanesEl), durationSec))), durationSec);
 		if (startSec === undefined) return clearGhost(); // no room in this lane: not a valid drop target
 		e.preventDefault();
 		ghost = { lane, startSec, durationSec };
@@ -218,7 +228,7 @@
 			durationSec: ghost.durationSec,
 			sourceInSec: 0,
 			volume: 1,
-			transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 }
+			transform: defaultTransform()
 		});
 		clearGhost();
 		saveProject(project);
@@ -239,10 +249,33 @@
 				right.startSec = time;
 				right.durationSec = clip.durationSec - cut;
 				if (right.type === 'media') right.sourceInSec += cut;
+				splitKeys(clip.transform, right.transform, cut);
 				clip.durationSec = cut;
 				track.clips.push(right);
 			}
 		}
+		saveProject(project);
+	}
+
+	/** Adds a 5 second solid at the playhead, in the top lane that has room for it there. */
+	function addSolid() {
+		const durationSec = 5;
+		const options = project.tracks
+			.map((_, lane) => ({ lane, start: fit(lane, time, durationSec) }))
+			.filter((o): o is { lane: number; start: number } => o.start !== undefined)
+			.sort((a, b) => Math.abs(a.start - time) - Math.abs(b.start - time) || a.lane - b.lane);
+		if (!options.length) return;
+
+		const id = crypto.randomUUID();
+		project.tracks[options[0].lane].clips.push({
+			id,
+			type: 'solid',
+			color: '#7c6cff',
+			startSec: options[0].start,
+			durationSec,
+			transform: defaultTransform()
+		});
+		selectedId = id;
 		saveProject(project);
 	}
 
@@ -254,9 +287,12 @@
 	}
 
 	function onkeydown(e: KeyboardEvent) {
-		if ((e.target as HTMLElement).closest('input, textarea')) return;
+		if (e.ctrlKey || e.metaKey || (e.target as HTMLElement).closest?.('input, textarea')) return;
 		if (e.key === 'Delete' || e.key === 'Backspace') remove();
 		if (e.key === 's' || e.key === 'S') split();
+		// Arrow keys step the playhead one frame.
+		if (e.key === 'ArrowLeft') time = Math.max(0, toFrame(time - 1 / project.fps));
+		if (e.key === 'ArrowRight') time = toFrame(time + 1 / project.fps);
 	}
 
 	// --- Scrolling and zoom --------------------------------------------------------------------
@@ -288,7 +324,13 @@
 		});
 	});
 
-	const kindColor = { video: 'bg-indigo-500', audio: 'bg-emerald-500', image: 'bg-amber-500' };
+	// A new frame rate moves the playhead onto the new frame grid too.
+	$effect(() => {
+		project.fps;
+		untrack(() => (time = toFrame(time)));
+	});
+
+	const kindColor ={ video: 'bg-indigo-500', audio: 'bg-emerald-500', image: 'bg-amber-500' };
 	const tool = 'rounded-md border border-line bg-raised px-3 py-1 text-xs hover:bg-line disabled:opacity-40';
 </script>
 
@@ -296,6 +338,7 @@
 
 <div class="flex h-full flex-col">
 	<div class="flex items-center gap-2 border-b border-line px-3 py-1.5">
+		<button class={tool} onclick={addSolid}>+ Solid</button>
 		<button class={tool} onclick={split}>Split <kbd class="text-muted">S</kbd></button>
 		<button class={tool} onclick={remove} disabled={!selectedId}>Delete <kbd class="text-muted">Del</kbd></button>
 		<label class="ml-auto flex items-center gap-2 text-xs text-muted">
@@ -344,9 +387,10 @@
 					<div
 						role="presentation"
 						class="group absolute h-10 cursor-grab touch-none overflow-hidden rounded px-3 py-1 text-xs text-white select-none
-							{asset ? kindColor[asset.kind] : 'bg-gray-500'}
+							{asset ? kindColor[asset.kind] : clip.type === 'solid' ? '' : 'bg-gray-500'}
 							{clip.id === selectedId ? 'ring-2 ring-white' : ''}"
 						style:top="{lane * LANE}px"
+						style:background-color={clip.type === 'solid' ? clip.color : undefined}
 						style:left="{x(clip.startSec)}px"
 						style:width="{clip.durationSec * pxPerSec}px"
 						onpointerdown={(e) => moveClip(e, clip)}
@@ -356,7 +400,15 @@
 							class="absolute inset-y-0 left-0 w-2 cursor-ew-resize bg-black/20 hover:bg-white/60"
 							onpointerdown={(e) => trimStart(e, clip)}
 						></div>
-						<span class="block truncate">{asset?.name}</span>
+						<span class="block truncate drop-shadow">{clip.type === 'solid' ? 'Solid' : asset?.name}</span>
+						{#if clip.id === selectedId}
+							{#each keyTimes(clip.transform) as keyTime (keyTime)}
+								<span
+									class="pointer-events-none absolute bottom-0.5 size-2 -translate-x-1/2 rotate-45 bg-white"
+									style:left="{keyTime * pxPerSec}px"
+								></span>
+							{/each}
+						{/if}
 						<div
 							role="presentation"
 							class="absolute inset-y-0 right-0 w-2 cursor-ew-resize bg-black/20 hover:bg-white/60"
@@ -388,7 +440,7 @@
 				<div
 					class="absolute top-0 -translate-x-1/2 rounded-b bg-white px-1.5 py-0.5 text-xs font-medium text-black tabular-nums"
 				>
-					{time.toFixed(1)}s
+					{timecode(time, project.fps)}
 				</div>
 			</div>
 		</div>

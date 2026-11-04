@@ -1,6 +1,8 @@
 <script lang="ts">
+	import { valueAt } from '#lib/animation.ts';
+	import { snapToFrame, timecode } from '#lib/frames.ts';
 	import { urls } from '#lib/media.svelte.ts';
-	import { projectDuration, type MediaClip, type Project } from '#lib/types.ts';
+	import { projectDuration, type MediaClip, type Project, type SolidClip } from '#lib/types.ts';
 	import ClipPlayer from './ClipPlayer.svelte';
 
 	let {
@@ -16,9 +18,21 @@
 		[...project.tracks]
 			.reverse()
 			.flatMap((t) => t.clips)
-			.filter((c): c is MediaClip => c.type === 'media')
+			.filter((c): c is MediaClip | SolidClip => c.type === 'media' || c.type === 'solid')
 			.filter((c) => time >= c.startSec && time < c.startSec + c.durationSec)
 	);
+
+	/** Position, rotation, scale and opacity of a clip at the playhead. cqw = 1% of the composition width. */
+	function layerStyle(clip: MediaClip | SolidClip) {
+		const local = time - clip.startSec;
+		const { x, y, scale, rotation, opacity } = clip.transform;
+		const cqw = (px: number) => `${(px / project.width) * 100}cqw`;
+		return (
+			`transform: translate(${cqw(valueAt(x, local))}, ${cqw(valueAt(y, local))}) ` +
+			`rotate(${valueAt(rotation, local)}deg) scale(${valueAt(scale, local) / 100}); ` +
+			`opacity: ${valueAt(opacity, local) / 100}`
+		);
+	}
 
 	// Playback clock.
 	$effect(() => {
@@ -39,10 +53,11 @@
 
 	function toggle() {
 		if (!playing && time >= duration) time = 0;
+		else if (playing) time = snapToFrame(time, project.fps); // stop on a whole frame
 		playing = !playing;
 	}
 
-	const format = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
+	const format = (s: number) => timecode(s, project.fps);
 </script>
 
 <svelte:window
@@ -58,15 +73,23 @@
 	<!-- The composition is the largest box with the project's aspect ratio that fits the available space. -->
 	<div class="grid min-h-0 w-full flex-1 place-items-center" style:container-type="size">
 		<div
-			class="relative overflow-hidden bg-black shadow-2xl ring-1 ring-white/30"
+			class="relative overflow-hidden shadow-2xl ring-1 ring-white/30"
+			style:background-color={project.background}
+			style:container-type="inline-size"
 			style:aspect-ratio="{project.width} / {project.height}"
 			style:width="min(100cqw, 100cqh * {project.width / project.height})"
 		>
 			{#each active as clip (clip.id)}
-				{@const asset = project.assets.find((a) => a.id === clip.assetId)}
-				{#if asset && urls[asset.id]}
-					<ClipPlayer {clip} {asset} url={urls[asset.id]} {time} {playing} />
-				{/if}
+				<div class="absolute inset-0" style={layerStyle(clip)}>
+					{#if clip.type === 'solid'}
+						<div class="absolute inset-0" style:background-color={clip.color}></div>
+					{:else}
+						{@const asset = project.assets.find((a) => a.id === clip.assetId)}
+						{#if asset && urls[asset.id]}
+							<ClipPlayer {clip} {asset} url={urls[asset.id]} {time} {playing} />
+						{/if}
+					{/if}
+				</div>
 			{/each}
 		</div>
 	</div>

@@ -63,7 +63,7 @@
 			<label class="grid gap-1 text-sm">
 				<span class="text-muted">Resolution</span>
 				<select bind:value={height} class="rounded-md border border-line bg-bg px-3 py-2">
-					{#each [360, 480, 720, 1080] as h (h)}
+					{#each [...new Set([360, 480, 720, 1080, project.height])].sort((a, b) => a - b) as h (h)}
 						<option value={h}>{h}p</option>
 					{/each}
 				</select>

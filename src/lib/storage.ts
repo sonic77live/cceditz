@@ -1,5 +1,7 @@
 import { delMany, entries, get, set } from 'idb-keyval';
-import { newProject, type Project } from './types';
+import { alignProject } from './frames';
+import { record } from './history';
+import { defaultTransform, newProject, type Project } from './types';
 
 // Projects live under "project:<id>", media files under "asset:<id>".
 // Browser only: call from onMount or event handlers, not during SSR.
@@ -16,12 +18,33 @@ export async function listProjects(): Promise<Project[]> {
 		.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-export const loadProject = (id: string) => get<Project>(projectKey(id));
+export async function loadProject(id: string) {
+	const project = await get<Project>(projectKey(id));
+	if (project) {
+		project.background ??= '#000000';
+		alignProject(project);
+	}
+	// Older projects stored plain numbers as transform; reset them to the animatable format.
+	for (const track of project?.tracks ?? []) {
+		for (const clip of track.clips) {
+			if (typeof clip.transform?.x !== 'object') clip.transform = defaultTransform();
+		}
+	}
+	return project;
+}
 
-export async function saveProject(project: Project) {
+/**
+ * Saves the project and, unless `record` is false, adds it to the undo history.
+ * Saves with the same `mergeKey` in quick succession become one undo step.
+ */
+export async function saveProject(
+	project: Project,
+	{ record: addToHistory = true, mergeKey }: { record?: boolean; mergeKey?: string } = {}
+) {
 	// Reactive proxies can't be structured-cloned, so copy to plain JSON first.
-	const plain = JSON.parse(JSON.stringify(project));
-	await set(projectKey(project.id), { ...plain, updatedAt: Date.now() });
+	const json = JSON.stringify(project);
+	if (addToHistory) record(json, mergeKey);
+	await set(projectKey(project.id), { ...JSON.parse(json), updatedAt: Date.now() });
 }
 
 export async function createProject(name: string) {

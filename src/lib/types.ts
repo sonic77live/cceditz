@@ -11,7 +11,22 @@ export type Asset = {
 	height?: number;
 };
 
-export type Transform = { x: number; y: number; scale: number; rotation: number; opacity: number };
+/**
+ * A number that can be animated. Without keys it is just `value`; with keys it is interpolated
+ * linearly between them (and `value` is ignored). Key times are in seconds from the start of the clip.
+ */
+export type Prop = { value: number; keys: { time: number; value: number }[] };
+
+/** x, y: pixels from the center of the composition. scale, opacity: percent. rotation: degrees. */
+export type Transform = { x: Prop; y: Prop; scale: Prop; rotation: Prop; opacity: Prop };
+
+export const defaultTransform = (): Transform => ({
+	x: { value: 0, keys: [] },
+	y: { value: 0, keys: [] },
+	scale: { value: 100, keys: [] },
+	rotation: { value: 0, keys: [] },
+	opacity: { value: 100, keys: [] }
+});
 
 type ClipBase = { id: string; startSec: number; durationSec: number };
 
@@ -32,7 +47,14 @@ export type TextClip = ClipBase & {
 	transform: Transform;
 };
 
-export type Clip = MediaClip | TextClip;
+/** A flat color that fills the whole composition (like a solid layer in other editors). */
+export type SolidClip = ClipBase & {
+	type: 'solid';
+	color: string;
+	transform: Transform;
+};
+
+export type Clip = MediaClip | SolidClip | TextClip;
 
 export type Track = { id: string; clips: Clip[] };
 
@@ -44,6 +66,7 @@ export type Project = {
 	width: number;
 	height: number;
 	fps: number;
+	background: string;
 	assets: Asset[];
 	/** First track is the top lane of the timeline and is drawn on top of the others. */
 	tracks: Track[];
@@ -60,6 +83,7 @@ export const newProject =(name: string): Project => ({
 	width: 1920,
 	height: 1080,
 	fps: 30,
+	background: '#000000',
 	assets: [],
 	tracks: []
 });
