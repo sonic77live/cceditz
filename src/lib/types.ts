@@ -45,7 +45,7 @@ export type Project = {
 	height: number;
 	fps: number;
 	assets: Asset[];
-	/** First track is drawn at the bottom. */
+	/** First track is the top lane of the timeline and is drawn on top of the others. */
 	tracks: Track[];
 };
 

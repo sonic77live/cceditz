@@ -1,39 +1,128 @@
 <script lang="ts">
+	import { tick, untrack } from 'svelte';
 	import { drag } from '#lib/media.svelte.ts';
 	import { saveProject } from '#lib/storage.ts';
 	import { projectDuration, type Asset, type Clip, type Project } from '#lib/types.ts';
 
 	let { project, time = $bindable() }: { project: Project; time: number } = $props();
 
-	const PX_PER_SEC = 80;
-	const LANE = 52; // lane height (48) + gap (4)
+	const LANE = 44; // lane height (40) + gap (4)
+	const MIN_LENGTH = 0.1;
+	const SNAP_PX = 8;
 
+	let pxPerSec = $state(80);
 	let viewWidth = $state(0);
+	let scroller: HTMLElement;
 	let lanesEl: HTMLElement;
 	let selectedId = $state<string>();
 	let ghost = $state<{ lane: number; startSec: number; durationSec: number }>();
+	let snapLine = $state<number>(); // second of the guide line shown while a clip is snapped
 
 	// Second 0 starts in the middle of the view.
 	const offset = $derived(viewWidth / 2);
-	const x = (sec: number) => offset + sec * PX_PER_SEC;
+	const x = (sec: number) => offset + sec * pxPerSec;
 	const seconds = $derived(Math.max(30, Math.ceil(projectDuration(project)) + 10));
 
 	// All clips in one flat list, so a clip keeps its element when it moves to another lane.
 	const clips = $derived(project.tracks.flatMap((track, lane) => track.clips.map((clip) => ({ clip, lane }))));
 
+	// Ruler ticks: the smallest step that leaves at least 60px between labels.
+	const tickStep = $derived([1, 2, 5, 10, 30, 60].find((s) => s * pxPerSec >= 60) ?? 60);
+	const formatTick = (s: number) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`);
+
 	const assetOf = (clip: Clip) =>
 		clip.type === 'media' ? project.assets.find((a) => a.id === clip.assetId) : undefined;
 	const lengthOf = (asset: Asset) =>
 		asset.durationSec && isFinite(asset.durationSec) ? asset.durationSec : 5;
+	/** How long a clip may get: video/audio can't run past the end of their file. */
+	const maxLength = (clip: Clip) => {
+		const asset = assetOf(clip);
+		if (clip.type !== 'media' || !asset || asset.kind === 'image') return Infinity;
+		return lengthOf(asset) - clip.sourceInSec;
+	};
 
 	/** Timeline second under a screen x, measured from the left edge of `el` (which spans the whole timeline). */
 	const timeAt = (clientX: number, el: HTMLElement) =>
-		Math.max(0, (clientX - el.getBoundingClientRect().left - offset) / PX_PER_SEC);
+		Math.max(0, (clientX - el.getBoundingClientRect().left - offset) / pxPerSec);
 	const laneAt = (clientY: number) =>
 		Math.min(
 			project.tracks.length - 1,
 			Math.max(0, Math.floor((clientY - lanesEl.getBoundingClientRect().top) / LANE))
 		);
+
+	// --- Snapping: to 0, the playhead and the edges of other clips -----------------------------
+
+	function nearest(sec: number, ignoreId?: string): number | undefined {
+		const points = [0, time, ...clips.filter((c) => c.clip.id !== ignoreId).flatMap(({ clip }) => [clip.startSec, clip.startSec + clip.durationSec])];
+		const best = points.reduce((a, b) => (Math.abs(b - sec) < Math.abs(a - sec) ? b : a));
+		return Math.abs(best - sec) * pxPerSec <= SNAP_PX ? best : undefined;
+	}
+	/** Snaps the start or the end of a clip, whichever is closer to a snap point. */
+	function snapClip(start: number, duration: number, ignoreId?: string) {
+		const a = nearest(start, ignoreId);
+		if (a !== undefined) return a;
+		const b = nearest(start + duration, ignoreId);
+		return b !== undefined ? b - duration : start;
+	}
+
+	/** The snap point a clip at `start` with `duration` is touching, if any (used for the guide line). */
+	function touching(start: number, duration: number, ignoreId?: string) {
+		const points = [0, time, ...clips.filter((c) => c.clip.id !== ignoreId).flatMap(({ clip }) => [clip.startSec, clip.startSec + clip.durationSec])];
+		return points.find((p) => Math.abs(p - start) < 1e-6 || Math.abs(p - (start + duration)) < 1e-6);
+	}
+
+	// --- No overlapping: clips in a lane never share time -------------------------------------
+
+	/** The free start closest to `start` where a clip of `duration` fits in `lane`, or undefined if it doesn't fit anywhere. */
+	function fit(lane: number, start: number, duration: number, ignoreId?: string) {
+		const others = project.tracks[lane].clips
+			.filter((c) => c.id !== ignoreId)
+			.toSorted((a, b) => a.startSec - b.startSec);
+		const gaps: [number, number][] = [];
+		let gapStart = 0;
+		for (const c of others) {
+			gaps.push([gapStart, c.startSec]);
+			gapStart = c.startSec + c.durationSec;
+		}
+		gaps.push([gapStart, Infinity]);
+
+		let best: number | undefined;
+		for (const [from, to] of gaps) {
+			if (to - from < duration - 1e-6) continue;
+			const s = Math.min(Math.max(start, from), to - duration);
+			if (best === undefined || Math.abs(s - start) < Math.abs(best - start)) best = s;
+		}
+		return best;
+	}
+
+	/** Where the neighbours of a clip end/start, so trimming can't run into them. */
+	function neighbours(clip: Clip) {
+		const lane = project.tracks.find((t) => t.clips.some((c) => c.id === clip.id));
+		let prevEnd = 0;
+		let nextStart = Infinity;
+		for (const c of lane?.clips ?? []) {
+			if (c.id === clip.id) continue;
+			if (c.startSec >= clip.startSec) nextStart = Math.min(nextStart, c.startSec);
+			else prevEnd = Math.max(prevEnd, c.startSec + c.durationSec);
+		}
+		return { prevEnd, nextStart };
+	}
+
+	// --- Pointer dragging ----------------------------------------------------------------------
+
+	/** Runs `move(dxSeconds, event)` while the pointer is dragged from this element; saves when released. */
+	function startDrag(e: PointerEvent, move: (dx: number, ev: PointerEvent) => void) {
+		e.stopPropagation();
+		const el = e.currentTarget as HTMLElement;
+		el.setPointerCapture(e.pointerId);
+		const startX = e.clientX;
+		el.onpointermove = (ev) => move((ev.clientX - startX) / pxPerSec, ev);
+		el.onpointerup = () => {
+			el.onpointermove = el.onpointerup = null;
+			snapLine = undefined;
+			saveProject(project);
+		};
+	}
 
 	// Playhead: click or drag on the ruler.
 	function scrub(e: PointerEvent) {
@@ -44,16 +133,77 @@
 		ruler.onpointerup = () => (ruler.onpointermove = ruler.onpointerup = null);
 	}
 
+	// Move a clip: sideways in time, up/down between lanes.
+	function moveClip(e: PointerEvent, clip: Clip) {
+		selectedId = clip.id;
+		const startSec = clip.startSec;
+		startDrag(e, (dx, ev) => {
+			const want = Math.max(0, snapClip(startSec + dx, clip.durationSec, clip.id));
+			const from = project.tracks.findIndex((t) => t.clips.some((c) => c.id === clip.id));
+			// Land in the nearest free spot; if the lane under the pointer has no room, stay in the current one.
+			let to = laneAt(ev.clientY);
+			let start = fit(to, want, clip.durationSec, clip.id);
+			if (start === undefined) {
+				to = from;
+				start = fit(from, want, clip.durationSec, clip.id) ?? clip.startSec;
+			}
+			clip.startSec = start;
+			snapLine = touching(start, clip.durationSec, clip.id);
+			if (to === from) return;
+			project.tracks[from].clips = project.tracks[from].clips.filter((c) => c.id !== clip.id);
+			project.tracks[to].clips.push(clip);
+		});
+	}
+
+	// Trim the right edge: only changes the length.
+	function trimEnd(e: PointerEvent, clip: Clip) {
+		selectedId = clip.id;
+		const { startSec, durationSec } = clip;
+		const { nextStart } = neighbours(clip);
+		startDrag(e, (dx) => {
+			const end = nearest(startSec + durationSec + dx, clip.id) ?? startSec + durationSec + dx;
+			clip.durationSec = Math.min(maxLength(clip), nextStart - startSec, Math.max(MIN_LENGTH, end - startSec));
+			snapLine = touching(clip.startSec, clip.durationSec, clip.id);
+		});
+	}
+
+	// Trim the left edge: moves the start, and the point in the source file the clip starts at.
+	function trimStart(e: PointerEvent, clip: Clip) {
+		selectedId = clip.id;
+		const { startSec, durationSec } = clip;
+		const endSec = startSec + durationSec;
+		const sourceIn = clip.type === 'media' ? clip.sourceInSec : 0;
+		const canExtend = clip.type === 'media' && assetOf(clip)?.kind !== 'image';
+		const { prevEnd } = neighbours(clip);
+		startDrag(e, (dx) => {
+			let start = nearest(startSec + dx, clip.id) ?? startSec + dx;
+			start = Math.min(endSec - MIN_LENGTH, Math.max(prevEnd, start));
+			if (canExtend) start = Math.max(start, startSec - sourceIn); // can't start before the source file does
+			clip.startSec = start;
+			clip.durationSec = endSec - start;
+			if (clip.type === 'media' && canExtend) clip.sourceInSec = sourceIn + (start - startSec);
+			snapLine = touching(clip.startSec, clip.durationSec, clip.id);
+		});
+	}
+
+	// --- Dropping assets from the media browser ------------------------------------------------
+
 	// Dragging an asset over the lanes shows a ghost clip where it will land.
 	function dragover(e: DragEvent) {
 		const asset = project.assets.find((a) => a.id === drag.assetId);
 		if (!asset) return;
+		const durationSec = lengthOf(asset);
+		const lane = laneAt(e.clientY);
+		const startSec = fit(lane, Math.max(0, snapClip(timeAt(e.clientX, lanesEl), durationSec)), durationSec);
+		if (startSec === undefined) return clearGhost(); // no room in this lane: not a valid drop target
 		e.preventDefault();
-		ghost = {
-			lane: laneAt(e.clientY),
-			startSec: timeAt(e.clientX, lanesEl),
-			durationSec: lengthOf(asset)
-		};
+		ghost = { lane, startSec, durationSec };
+		snapLine = touching(startSec, durationSec);
+	}
+
+	function clearGhost() {
+		ghost = undefined;
+		snapLine = undefined;
 	}
 
 	function drop(e: DragEvent) {
@@ -70,111 +220,176 @@
 			volume: 1,
 			transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 }
 		});
-		ghost = undefined;
+		clearGhost();
 		saveProject(project);
 	}
 
-	// Drag a clip sideways to move it in time, up/down to move it to another lane.
-	function dragClip(e: PointerEvent, clip: Clip) {
-		const el = e.currentTarget as HTMLElement;
-		el.setPointerCapture(e.pointerId);
-		selectedId = clip.id;
-		const startX = e.clientX;
-		const startSec = clip.startSec;
+	// --- Tools ---------------------------------------------------------------------------------
 
-		el.onpointermove = (ev) => {
-			clip.startSec = Math.max(0, startSec + (ev.clientX - startX) / PX_PER_SEC);
-			const from = project.tracks.findIndex((t) => t.clips.some((c) => c.id === clip.id));
-			const to = laneAt(ev.clientY);
-			if (to === from) return;
-			project.tracks[from].clips = project.tracks[from].clips.filter((c) => c.id !== clip.id);
-			project.tracks[to].clips.push(clip);
-		};
-		el.onpointerup = () => {
-			el.onpointermove = el.onpointerup = null;
-			saveProject(project);
-		};
+	/** Cuts the selected clip at the playhead (or every clip under the playhead if none is selected). */
+	function split() {
+		for (const track of project.tracks) {
+			for (const clip of [...track.clips]) {
+				if (selectedId && clip.id !== selectedId) continue;
+				const cut = time - clip.startSec;
+				if (cut <= MIN_LENGTH || cut >= clip.durationSec - MIN_LENGTH) continue;
+
+				const right = structuredClone($state.snapshot(clip));
+				right.id = crypto.randomUUID();
+				right.startSec = time;
+				right.durationSec = clip.durationSec - cut;
+				if (right.type === 'media') right.sourceInSec += cut;
+				clip.durationSec = cut;
+				track.clips.push(right);
+			}
+		}
+		saveProject(project);
 	}
 
-	function onkeydown(e: KeyboardEvent) {
-		if (e.key !== 'Delete' || !selectedId || e.target instanceof HTMLInputElement) return;
+	function remove() {
+		if (!selectedId) return;
 		for (const track of project.tracks) track.clips = track.clips.filter((c) => c.id !== selectedId);
 		selectedId = undefined;
 		saveProject(project);
 	}
 
+	function onkeydown(e: KeyboardEvent) {
+		if ((e.target as HTMLElement).closest('input, textarea')) return;
+		if (e.key === 'Delete' || e.key === 'Backspace') remove();
+		if (e.key === 's' || e.key === 'S') split();
+	}
+
+	// --- Scrolling and zoom --------------------------------------------------------------------
+
+	/** Mouse wheel scrolls sideways; ctrl + wheel zooms around the pointer. */
+	function wheel(node: HTMLElement) {
+		async function onwheel(e: WheelEvent) {
+			e.preventDefault();
+			if (!e.ctrlKey) {
+				node.scrollLeft += e.deltaX || e.deltaY;
+				return;
+			}
+			const pointerX = e.clientX - node.getBoundingClientRect().left;
+			const sec = (node.scrollLeft + pointerX - offset) / pxPerSec;
+			pxPerSec = Math.min(300, Math.max(10, pxPerSec * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
+			await tick();
+			node.scrollLeft = offset + sec * pxPerSec - pointerX;
+		}
+		node.addEventListener('wheel', onwheel, { passive: false });
+		return { destroy: () => node.removeEventListener('wheel', onwheel) };
+	}
+
+	// Keep the playhead in view while playing.
+	$effect(() => {
+		time; // only re-run when the playhead moves, not on zoom or resize
+		untrack(() => {
+			const px = x(time);
+			if (px < scroller.scrollLeft || px > scroller.scrollLeft + viewWidth) scroller.scrollLeft = px - 40;
+		});
+	});
+
 	const kindColor = { video: 'bg-indigo-500', audio: 'bg-emerald-500', image: 'bg-amber-500' };
+	const tool = 'rounded-md border border-line bg-raised px-3 py-1 text-xs hover:bg-line disabled:opacity-40';
 </script>
 
 <svelte:window {onkeydown} />
 
-<div class="h-full overflow-auto" bind:clientWidth={viewWidth}>
-	<div class="relative min-h-full" style:width="{x(seconds)}px">
-		<!-- Ruler -->
-		<div
-			role="presentation"
-			class="sticky top-0 z-10 h-7 cursor-pointer border-b border-line bg-surface"
-			onpointerdown={scrub}
-		>
-			{#each { length: Math.floor(seconds / 5) + 1 } as _, i (i)}
-				<span
-					class="absolute bottom-0 h-3 border-l border-muted/50 pl-1 text-xs leading-3 text-muted select-none"
-					style:left="{x(i * 5)}px"
-				>
-					{i * 5}s
-				</span>
-			{/each}
-		</div>
+<div class="flex h-full flex-col">
+	<div class="flex items-center gap-2 border-b border-line px-3 py-1.5">
+		<button class={tool} onclick={split}>Split <kbd class="text-muted">S</kbd></button>
+		<button class={tool} onclick={remove} disabled={!selectedId}>Delete <kbd class="text-muted">Del</kbd></button>
+		<label class="ml-auto flex items-center gap-2 text-xs text-muted">
+			Zoom
+			<input type="range" min="10" max="300" bind:value={pxPerSec} class="w-28 accent-accent" />
+		</label>
+	</div>
 
-		<!-- Lanes: fixed rows, clips sit on top of them -->
-		<div
-			bind:this={lanesEl}
-			role="presentation"
-			class="relative mt-1"
-			ondragover={dragover}
-			ondragleave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && (ghost = undefined)}
-			ondrop={drop}
-		>
-			{#each project.tracks as track, i (track.id)}
-				<div
-					class="mb-1 h-12 rounded {ghost?.lane === i ? 'bg-white/10' : 'bg-bg/60'}"
-					style:margin-left="{offset}px"
-				></div>
-			{/each}
-
-			{#each clips as { clip, lane } (clip.id)}
-				{@const asset = assetOf(clip)}
-				<div
-					role="presentation"
-					class="absolute h-12 cursor-grab touch-none overflow-hidden rounded px-2 py-1 text-xs text-white select-none
-						{asset ? kindColor[asset.kind] : 'bg-gray-500'}
-						{clip.id === selectedId ? 'ring-2 ring-white' : ''}"
-					style:top="{lane * LANE}px"
-					style:left="{x(clip.startSec)}px"
-					style:width="{clip.durationSec * PX_PER_SEC}px"
-					onpointerdown={(e) => dragClip(e, clip)}
-				>
-					<span class="truncate">{asset?.name}</span>
-				</div>
-			{/each}
-
-			{#if ghost}
-				<div
-					class="pointer-events-none absolute h-12 rounded border-2 border-dashed border-white bg-white/25"
-					style:top="{ghost.lane * LANE}px"
-					style:left="{x(ghost.startSec)}px"
-					style:width="{ghost.durationSec * PX_PER_SEC}px"
-				></div>
-			{/if}
-		</div>
-
-		<!-- Playhead: line with a labelled handle on the ruler -->
-		<div class="pointer-events-none absolute inset-y-0 z-20" style:left="{x(time)}px">
-			<div class="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-white"></div>
+	<div class="min-h-0 flex-1 overflow-auto" bind:this={scroller} bind:clientWidth={viewWidth} use:wheel>
+		<div class="relative min-h-full" style:width="{x(seconds)}px">
+			<!-- Ruler -->
 			<div
-				class="absolute top-0 -translate-x-1/2 rounded-b bg-white px-1.5 py-0.5 text-xs font-medium text-black tabular-nums"
+				role="presentation"
+				class="sticky top-0 z-10 h-7 cursor-pointer border-b border-line bg-surface"
+				onpointerdown={scrub}
 			>
-				{time.toFixed(1)}s
+				{#each { length: Math.floor(seconds / tickStep) + 1 } as _, i (i)}
+					<span
+						class="absolute bottom-0 h-3 border-l border-muted/50 pl-1 text-xs leading-3 text-muted select-none"
+						style:left="{x(i * tickStep)}px"
+					>
+						{formatTick(i * tickStep)}
+					</span>
+				{/each}
+			</div>
+
+			<!-- Lanes: fixed rows, clips sit on top of them -->
+			<div
+				bind:this={lanesEl}
+				role="presentation"
+				class="relative mt-1"
+				onpointerdown={() => (selectedId = undefined)}
+				ondragover={dragover}
+				ondragleave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && clearGhost()}
+				ondrop={drop}
+			>
+				{#each project.tracks as track, i (track.id)}
+					<div
+						class="mb-1 h-10 rounded {ghost?.lane === i ? 'bg-white/10' : 'bg-bg/60'}"
+						style:margin-left="{offset}px"
+					></div>
+				{/each}
+
+				{#each clips as { clip, lane } (clip.id)}
+					{@const asset = assetOf(clip)}
+					<div
+						role="presentation"
+						class="group absolute h-10 cursor-grab touch-none overflow-hidden rounded px-3 py-1 text-xs text-white select-none
+							{asset ? kindColor[asset.kind] : 'bg-gray-500'}
+							{clip.id === selectedId ? 'ring-2 ring-white' : ''}"
+						style:top="{lane * LANE}px"
+						style:left="{x(clip.startSec)}px"
+						style:width="{clip.durationSec * pxPerSec}px"
+						onpointerdown={(e) => moveClip(e, clip)}
+					>
+						<div
+							role="presentation"
+							class="absolute inset-y-0 left-0 w-2 cursor-ew-resize bg-black/20 hover:bg-white/60"
+							onpointerdown={(e) => trimStart(e, clip)}
+						></div>
+						<span class="block truncate">{asset?.name}</span>
+						<div
+							role="presentation"
+							class="absolute inset-y-0 right-0 w-2 cursor-ew-resize bg-black/20 hover:bg-white/60"
+							onpointerdown={(e) => trimEnd(e, clip)}
+						></div>
+					</div>
+				{/each}
+
+				{#if snapLine !== undefined}
+					<div
+						class="pointer-events-none absolute inset-y-0 z-10 w-px -translate-x-1/2 bg-amber-300"
+						style:left="{x(snapLine)}px"
+					></div>
+				{/if}
+
+				{#if ghost}
+					<div
+						class="pointer-events-none absolute h-10 rounded border-2 border-dashed border-white bg-white/25"
+						style:top="{ghost.lane * LANE}px"
+						style:left="{x(ghost.startSec)}px"
+						style:width="{ghost.durationSec * pxPerSec}px"
+					></div>
+				{/if}
+			</div>
+
+			<!-- Playhead: line with a labelled handle on the ruler -->
+			<div class="pointer-events-none absolute inset-y-0 z-20" style:left="{x(time)}px">
+				<div class="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-white"></div>
+				<div
+					class="absolute top-0 -translate-x-1/2 rounded-b bg-white px-1.5 py-0.5 text-xs font-medium text-black tabular-nums"
+				>
+					{time.toFixed(1)}s
+				</div>
 			</div>
 		</div>
 	</div>

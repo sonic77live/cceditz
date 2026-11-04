@@ -24,7 +24,7 @@
 <svelte:head><title>{project?.name ?? 'Editor'}</title></svelte:head>
 
 {#if project}
-	<div class="grid h-screen grid-cols-1 grid-rows-[auto_1fr_16rem]">
+	<div class="grid h-screen grid-cols-1 grid-rows-[auto_1fr_19rem]">
 		<header class="flex items-center gap-4 border-b border-line bg-surface px-4 py-2">
 			<a href={resolve('/open')} class="text-muted hover:text-fg">← Projects</a>
 			<h1 class="font-medium">{project.name}</h1>
@@ -37,7 +37,7 @@
 			<aside class="min-h-0 overflow-y-auto border-r border-line bg-surface">
 				<MediaBrowser {project} />
 			</aside>
-			<section class="min-h-0">
+			<section class="min-h-0 bg-bg">
 				<Preview {project} bind:time bind:playing />
 			</section>
 		</div>
