@@ -15,7 +15,11 @@ export type Asset = {
  * A number that can be animated. Without keys it is just `value`; with keys it is interpolated
  * linearly between them (and `value` is ignored). Key times are in seconds from the start of the clip.
  */
-export type Prop = { value: number; keys: { time: number; value: number }[] };
+export type Prop = { value: number; keys: Key[] };
+
+/** How a value moves from this key to the next one: straight, smooth (easy ease), or jump (hold). */
+export type Ease = 'linear' | 'ease' | 'hold';
+export type Key = { id: string; time: number; value: number; ease?: Ease };
 
 /** x, y: pixels from the center of the composition. scale, opacity: percent. rotation: degrees. */
 export type Transform = { x: Prop; y: Prop; scale: Prop; rotation: Prop; opacity: Prop };

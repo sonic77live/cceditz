@@ -1,4 +1,4 @@
-import type { Prop, Transform } from './types.ts';
+import type { Ease, Key, Prop, Transform } from './types.ts';
 
 // Keyframe helpers. `t` is always the time from the start of the clip, in seconds.
 
@@ -14,6 +14,8 @@ export const PROPS: { key: keyof Transform; label: string; unit: string; min?: n
 	{ key: 'opacity', label: 'Opacity', unit: '%', min: 0, max: 100 }
 ];
 
+const newKey = (time: number, value: number): Key => ({ id: crypto.randomUUID(), time, value });
+
 /** The value of a property at time `t`. */
 export function valueAt(prop: Prop, t: number): number {
 	const keys = prop.keys;
@@ -21,10 +23,14 @@ export function valueAt(prop: Prop, t: number): number {
 	if (t <= keys[0].time) return keys[0].value;
 	const last = keys[keys.length - 1];
 	if (t >= last.time) return last.value;
+
 	const next = keys.findIndex((k) => k.time > t);
 	const a = keys[next - 1];
 	const b = keys[next];
-	return a.value + ((b.value - a.value) * (t - a.time)) / (b.time - a.time);
+	if (a.ease === 'hold') return a.value;
+	let f = (t - a.time) / (b.time - a.time);
+	if (a.ease === 'ease') f = f * f * (3 - 2 * f); // smoothstep: slow in, slow out
+	return a.value + (b.value - a.value) * f;
 }
 
 export const keyAt = (prop: Prop, t: number) => prop.keys.find((k) => Math.abs(k.time - t) < SAME_KEY);
@@ -32,7 +38,7 @@ export const keyAt = (prop: Prop, t: number) => prop.keys.find((k) => Math.abs(k
 function setKey(prop: Prop, t: number, value: number) {
 	const key = keyAt(prop, t);
 	if (key) key.value = value;
-	else prop.keys = [...prop.keys, { time: t, value }].sort((a, b) => a.time - b.time);
+	else prop.keys = [...prop.keys, newKey(t, value)].sort((a, b) => a.time - b.time);
 }
 
 /** Changes a value. If the property is animated this sets a key at `t` (like other editors do). */
@@ -47,7 +53,7 @@ export function toggleAnimated(prop: Prop, t: number) {
 		prop.value = valueAt(prop, t);
 		prop.keys = [];
 	} else {
-		prop.keys = [{ time: t, value: prop.value }];
+		prop.keys = [newKey(t, prop.value)];
 	}
 }
 
@@ -59,10 +65,37 @@ export function toggleKey(prop: Prop, t: number) {
 	prop.keys = prop.keys.filter((k) => k !== key);
 }
 
+/** The key before (`-1`) or after (`1`) time `t`, if any. */
+export function neighbourKey(prop: Prop, t: number, direction: -1 | 1) {
+	const eps = SAME_KEY / 2;
+	return direction < 0
+		? prop.keys.findLast((k) => k.time < t - eps)
+		: prop.keys.find((k) => k.time > t + eps);
+}
+
 /** All times (seconds from clip start) that have a key on any property. */
 export const keyTimes = (transform: Transform) => [
 	...new Set(Object.values(transform).flatMap((p) => p.keys.map((k) => k.time)))
 ];
+
+/** Every key of a clip, with the property it belongs to. */
+export const allKeys = (transform: Transform) =>
+	Object.values(transform).flatMap((prop) => prop.keys.map((key) => ({ prop, key })));
+
+/** Deletes keys. A property that loses its last key stops being animated and keeps its value at time `t`. */
+export function removeKeys(transform: Transform, ids: string[], t: number) {
+	for (const prop of Object.values(transform)) {
+		const gone = prop.keys.filter((k) => ids.includes(k.id));
+		if (!gone.length) continue;
+		const rest = prop.keys.filter((k) => !ids.includes(k.id));
+		if (!rest.length) prop.value = valueAt(prop, t); // keep what the playhead currently shows
+		prop.keys = rest;
+	}
+}
+
+export function setEase(transform: Transform, ids: string[], ease: Ease) {
+	for (const { key } of allKeys(transform)) if (ids.includes(key.id)) key.ease = ease;
+}
 
 /** Moves all keys by `delta` seconds (used when the start of a clip is trimmed). */
 export function shiftKeys(transform: Transform, delta: number) {
@@ -79,10 +112,12 @@ export function splitKeys(left: Transform, right: Transform, cut: number) {
 		const r = right[name];
 		if (l.keys.length === 0) continue;
 		const value = valueAt(l, cut);
-		l.keys = [...l.keys.filter((k) => k.time < cut - SAME_KEY), { time: cut, value }];
+		l.keys = [...l.keys.filter((k) => k.time < cut - SAME_KEY), newKey(cut, value)];
 		r.keys = [
-			{ time: 0, value },
-			...r.keys.filter((k) => k.time > cut + SAME_KEY).map((k) => ({ time: k.time - cut, value: k.value }))
+			newKey(0, value),
+			...r.keys
+				.filter((k) => k.time > cut + SAME_KEY)
+				.map((k) => ({ ...k, id: crypto.randomUUID(), time: k.time - cut }))
 		];
 	}
 }

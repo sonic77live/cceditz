@@ -28,6 +28,8 @@ export async function loadProject(id: string) {
 	for (const track of project?.tracks ?? []) {
 		for (const clip of track.clips) {
 			if (typeof clip.transform?.x !== 'object') clip.transform = defaultTransform();
+			// Keys saved before they had ids.
+			for (const prop of Object.values(clip.transform)) for (const key of prop.keys) key.id ??= crypto.randomUUID();
 		}
 	}
 	return project;

@@ -2,9 +2,9 @@
 	import { tick, untrack } from 'svelte';
 	import { drag } from '#lib/media.svelte.ts';
 	import { saveProject } from '#lib/storage.ts';
-	import { keyTimes, shiftKeys, splitKeys } from '#lib/animation.ts';
+	import { PROPS, allKeys, keyTimes, removeKeys, setEase, shiftKeys, splitKeys } from '#lib/animation.ts';
 	import { floorToFrame, snapToFrame, timecode } from '#lib/frames.ts';
-	import { defaultTransform, projectDuration, type Asset, type Clip, type Project } from '#lib/types.ts';
+	import { defaultTransform, projectDuration, type Asset, type Clip, type Ease, type Project } from '#lib/types.ts';
 
 	let {
 		project,
@@ -31,6 +31,17 @@
 
 	// All clips in one flat list, so a clip keeps its element when it moves to another lane.
 	const clips = $derived(project.tracks.flatMap((track, lane) => track.clips.map((clip) => ({ clip, lane }))));
+
+	// Keyframes of the selected clip are shown as rows under the lanes.
+	let selectedKeys = $state<string[]>([]);
+	const selectedClip = $derived(clips.find((c) => c.clip.id === selectedId)?.clip);
+	const animatedProps = $derived(
+		selectedClip ? PROPS.filter((p) => selectedClip.transform[p.key].keys.length > 0) : []
+	);
+	$effect(() => {
+		selectedId; // keys belong to one clip: forget the key selection when another clip is selected
+		untrack(() => (selectedKeys = []));
+	});
 
 	// Ruler ticks: the smallest step that leaves at least 60px between labels.
 	const tickStep = $derived([1, 2, 5, 10, 30, 60].find((s) => s * pxPerSec >= 60) ?? 60);
@@ -279,6 +290,47 @@
 		saveProject(project);
 	}
 
+	// --- Keyframes -----------------------------------------------------------------------------
+
+	/** Selects a key (Shift adds to the selection) and drags it, with the other selected keys, in time. */
+	function dragKey(e: PointerEvent, clip: Clip, id: string) {
+		if (e.shiftKey) {
+			selectedKeys = selectedKeys.includes(id) ? selectedKeys.filter((k) => k !== id) : [...selectedKeys, id];
+		} else if (!selectedKeys.includes(id)) {
+			selectedKeys = [id];
+		}
+
+		const moving = allKeys(clip.transform)
+			.filter(({ key }) => selectedKeys.includes(key.id))
+			.map(({ key }) => ({ key, from: key.time }));
+		if (!moving.length) return e.stopPropagation();
+
+		const first = Math.min(...moving.map((m) => m.from));
+		const last = Math.max(...moving.map((m) => m.from));
+		startDrag(e, (dx) => {
+			// Keys stay on whole frames and inside the clip.
+			const delta = Math.min(clip.durationSec - last, Math.max(-first, toFrame(dx)));
+			for (const m of moving) m.key.time = m.from + delta;
+			for (const prop of Object.values(clip.transform)) prop.keys.sort((a, b) => a.time - b.time);
+		});
+	}
+
+	function deleteKeys() {
+		if (!selectedClip) return;
+		removeKeys(selectedClip.transform, selectedKeys, time - selectedClip.startSec);
+		selectedKeys = [];
+		saveProject(project);
+	}
+
+	/** Sets the easing of the selected keys; without an argument it toggles easy ease on/off. */
+	function ease(kind?: Ease) {
+		if (!selectedClip || !selectedKeys.length) return;
+		const keys = allKeys(selectedClip.transform).filter(({ key }) => selectedKeys.includes(key.id));
+		const next = kind ?? (keys.every(({ key }) => key.ease === 'ease') ? 'linear' : 'ease');
+		setEase(selectedClip.transform, selectedKeys, next);
+		saveProject(project);
+	}
+
 	function remove() {
 		if (!selectedId) return;
 		for (const track of project.tracks) track.clips = track.clips.filter((c) => c.id !== selectedId);
@@ -288,11 +340,22 @@
 
 	function onkeydown(e: KeyboardEvent) {
 		if (e.ctrlKey || e.metaKey || (e.target as HTMLElement).closest?.('input, textarea')) return;
-		if (e.key === 'Delete' || e.key === 'Backspace') remove();
+		if (e.key === 'Delete' || e.key === 'Backspace') (selectedKeys.length ? deleteKeys : remove)();
 		if (e.key === 's' || e.key === 'S') split();
 		// Arrow keys step the playhead one frame.
 		if (e.key === 'ArrowLeft') time = Math.max(0, toFrame(time - 1 / project.fps));
 		if (e.key === 'ArrowRight') time = toFrame(time + 1 / project.fps);
+		// J / K jump to the previous / next keyframe of the selected clip, F9 toggles easy ease.
+		if ((e.key === 'j' || e.key === 'k') && selectedClip) {
+			const half = 0.5 / project.fps;
+			const times = keyTimes(selectedClip.transform).map((t) => selectedClip.startSec + t).sort((a, b) => a - b);
+			const target = e.key === 'j' ? times.findLast((t) => t < time - half) : times.find((t) => t > time + half);
+			if (target !== undefined) time = toFrame(target);
+		}
+		if (e.key === 'F9') {
+			e.preventDefault();
+			ease();
+		}
 	}
 
 	// --- Scrolling and zoom --------------------------------------------------------------------
@@ -341,6 +404,13 @@
 		<button class={tool} onclick={addSolid}>+ Solid</button>
 		<button class={tool} onclick={split}>Split <kbd class="text-muted">S</kbd></button>
 		<button class={tool} onclick={remove} disabled={!selectedId}>Delete <kbd class="text-muted">Del</kbd></button>
+		{#if selectedKeys.length}
+			<span class="mx-1 h-4 w-px bg-line"></span>
+			<span class="text-xs text-muted">{selectedKeys.length} keyframe{selectedKeys.length > 1 ? 's' : ''}</span>
+			<button class={tool} onclick={() => ease('ease')}>Ease <kbd class="text-muted">F9</kbd></button>
+			<button class={tool} onclick={() => ease('linear')}>Linear</button>
+			<button class={tool} onclick={() => ease('hold')}>Hold</button>
+		{/if}
 		<label class="ml-auto flex items-center gap-2 text-xs text-muted">
 			Zoom
 			<input type="range" min="10" max="300" bind:value={pxPerSec} class="w-28 accent-accent" />
@@ -433,6 +503,36 @@
 					></div>
 				{/if}
 			</div>
+
+			<!-- Keyframes of the selected clip: one row per animated property -->
+			{#if selectedClip && animatedProps.length}
+				{@const clip = selectedClip}
+				<div class="mt-2 border-t border-line pt-1">
+					{#each animatedProps as { key, label } (key)}
+						<div class="relative h-6">
+							<div
+								class="absolute inset-y-1 rounded bg-white/5"
+								style:left="{x(clip.startSec)}px"
+								style:width="{clip.durationSec * pxPerSec}px"
+							></div>
+							<span class="pointer-events-none sticky left-2 inline-block text-xs text-muted select-none">
+								{label}
+							</span>
+							{#each clip.transform[key].keys as k (k.id)}
+								<div
+									role="presentation"
+									class="absolute top-1/2 z-10 size-3 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize touch-none
+										{k.ease === 'hold' ? '' : k.ease === 'ease' ? 'rounded-full' : 'rotate-45'}
+										{selectedKeys.includes(k.id) ? 'bg-amber-300' : 'bg-white'}"
+									style:left="{x(clip.startSec + k.time)}px"
+									title="{label}: {k.value.toFixed(2)}"
+									onpointerdown={(e) => dragKey(e, clip, k.id)}
+								></div>
+							{/each}
+						</div>
+					{/each}
+				</div>
+			{/if}
 
 			<!-- Playhead: line with a labelled handle on the ruler -->
 			<div class="pointer-events-none absolute inset-y-0 z-20" style:left="{x(time)}px">

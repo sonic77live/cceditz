@@ -46,7 +46,7 @@
 <svelte:window {onkeydown} />
 
 {#if project}
-	<div class="grid h-screen grid-cols-1 grid-rows-[auto_1fr_19rem]">
+	<div class="grid h-screen grid-cols-1 grid-rows-[auto_1fr_22rem]">
 		<header class="flex items-center gap-4 border-b border-line bg-surface px-4 py-2">
 			<a href={resolve('/open')} class="text-muted hover:text-fg">← Projects</a>
 			<h1 class="font-medium">{project.name}</h1>
@@ -65,7 +65,7 @@
 			</button>
 		</header>
 
-		<div class="grid min-h-0 grid-cols-[18rem_minmax(0,1fr)_17rem]">
+		<div class="grid min-h-0 grid-cols-[18rem_minmax(0,1fr)_20rem]">
 			<aside class="min-h-0 overflow-y-auto border-r border-line bg-surface">
 				<MediaBrowser {project} />
 			</aside>
@@ -73,7 +73,7 @@
 				<Preview {project} bind:time bind:playing />
 			</section>
 			<aside class="min-h-0 border-l border-line bg-surface">
-				<EffectControls {project} {selectedId} {time} />
+				<EffectControls {project} {selectedId} bind:time />
 			</aside>
 		</div>
 

@@ -1,9 +1,21 @@
 <script lang="ts">
-	import { PROPS, keyAt, setValue, toggleAnimated, toggleKey, valueAt } from '#lib/animation.ts';
+	import {
+		PROPS,
+		keyAt,
+		neighbourKey,
+		setValue,
+		toggleAnimated,
+		toggleKey,
+		valueAt
+	} from '#lib/animation.ts';
 	import { saveProject } from '#lib/storage.ts';
-	import type { Project } from '#lib/types.ts';
+	import type { Prop, Project } from '#lib/types.ts';
 
-	let { project, selectedId, time }: { project: Project; selectedId?: string; time: number } = $props();
+	let {
+		project,
+		selectedId,
+		time = $bindable()
+	}: { project: Project; selectedId?: string; time: number } = $props();
 
 	const clip = $derived(project.tracks.flatMap((t) => t.clips).find((c) => c.id === selectedId));
 	const asset = $derived(
@@ -15,7 +27,14 @@
 
 	// Edits to the same field in quick succession (typing, dragging the color picker) undo as one step.
 	const save = (mergeKey?: string) => saveProject(project, { mergeKey });
-	const icon = 'grid size-6 place-items-center rounded text-sm hover:bg-line';
+
+	/** Moves the playhead to the previous / next keyframe of a property. */
+	function jump(prop: Prop, direction: -1 | 1) {
+		const key = neighbourKey(prop, local, direction);
+		if (clip && key) time = clip.startSec + key.time;
+	}
+
+	const icon = 'grid size-6 shrink-0 place-items-center rounded text-sm hover:bg-line disabled:opacity-30 disabled:hover:bg-transparent';
 </script>
 
 <div class="flex h-full flex-col gap-4 overflow-y-auto p-4 text-sm">
@@ -45,7 +64,7 @@
 			{#each PROPS as { key, label, unit, min, max } (key)}
 				{@const prop = clip.transform[key]}
 				{@const animated = prop.keys.length > 0}
-				<div class="flex items-center gap-2">
+				<div class="flex items-center gap-1">
 					<button
 						class="{icon} {animated ? 'text-accent' : 'text-muted'}"
 						title={animated ? 'Turn off keyframes' : 'Animate: add a keyframe at the playhead'}
@@ -56,8 +75,8 @@
 					>
 						⏱
 					</button>
-					<label class="flex flex-1 items-center justify-between gap-2">
-						<span class="text-muted">{label}</span>
+					<label class="flex min-w-0 flex-1 items-center justify-between gap-1">
+						<span class="truncate text-muted">{label}</span>
 						<span class="flex items-center gap-1">
 							<input
 								type="number"
@@ -70,32 +89,52 @@
 									setValue(prop, local, value);
 									save(`${clip.id}:${key}`);
 								}}
-								class="w-20 rounded border border-line bg-bg px-2 py-1 text-right tabular-nums"
+								class="w-[4.5rem] rounded border border-line bg-bg px-2 py-1 text-right tabular-nums"
 							/>
-							<span class="w-4 text-xs text-muted">{unit}</span>
+							<span class="w-3 text-xs text-muted">{unit}</span>
 						</span>
 					</label>
-					{#if animated}
-						<button
-							class="{icon} text-accent"
-							title="Add or remove a keyframe at the playhead"
-							onclick={() => {
-								toggleKey(prop, local);
-								save();
-							}}
-						>
-							{keyAt(prop, local) ? '◆' : '◇'}
-						</button>
-					{:else}
-						<span class="size-6"></span>
-					{/if}
+
+					<!-- Keyframe navigator: previous key, add/remove key at the playhead, next key -->
+					<div class="flex w-[4.5rem] shrink-0 justify-end">
+						{#if animated}
+							<button
+								class={icon}
+								title="Previous keyframe"
+								disabled={!neighbourKey(prop, local, -1)}
+								onclick={() => jump(prop, -1)}
+							>
+								◀
+							</button>
+							<button
+								class="{icon} text-accent"
+								title="Add or remove a keyframe at the playhead"
+								onclick={() => {
+									toggleKey(prop, local);
+									save();
+								}}
+							>
+								{keyAt(prop, local) ? '◆' : '◇'}
+							</button>
+							<button
+								class={icon}
+								title="Next keyframe"
+								disabled={!neighbourKey(prop, local, 1)}
+								onclick={() => jump(prop, 1)}
+							>
+								▶
+							</button>
+						{/if}
+					</div>
 				</div>
 			{/each}
 		</div>
 
 		<p class="text-xs text-muted">
 			Click ⏱ to animate a property. While it is animated, changing a value sets a keyframe at the
-			playhead.
+			playhead. Keyframes appear below the lanes of the timeline: drag them, select several with
+			Shift, change their easing, or press Delete to remove them. J / K jump to the previous / next
+			keyframe.
 		</p>
 	{/if}
 </div>
