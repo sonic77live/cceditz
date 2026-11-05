@@ -41,6 +41,10 @@ by path (nothing is copied), so keep the files where they are.
 * **Timeline**: drag clips (also between lanes), drag the edges to trim, `S` splits at the playhead, `Del` deletes,
   `←` `→` step one frame, mouse wheel scrolls, `Ctrl` + wheel zooms, `+ Solid` adds a color layer.
   Clips snap to the playhead and to each other and can never overlap.
+* **Numbers** (position, scale, opacity, sizes, ...) work like in After Effects: the violet value is dragged sideways to change it,
+  without limit (`Shift` ten times faster, `Ctrl` ten times finer; the pointer stays put, so it never hits the screen edge).
+  Click without dragging to type: `Enter` keeps, `Esc` cancels, and `+50`, `*2`, `/2` or `960/2+10` work on the value that is
+  there. `Up` / `Down` nudge while typing (`Shift` 10, `Ctrl` 0.1), `Ctrl` + wheel steps. A whole drag is one undo step.
 * **Several clips at once**: `Ctrl`- or `Shift`-click adds a clip to the selection (or takes it out), drag a rectangle over empty
   space to select everything it touches, `Ctrl+A` selects all. Drag any selected clip to move them all together (same time,
   same number of lanes, never onto clips that stay). The Clip, FX and Text tabs then change what the clips have in common

@@ -4,9 +4,10 @@ blends and fits, its sound, and one-click keyframe presets."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QMessageBox, QSlider, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QMessageBox, QSlider, QToolButton, QVBoxLayout, QWidget
 
 from .controls import ChipGroup, Segmented
+from .scrub import ScrubField
 
 from .. import animation as an
 from .. import edit_ops as ops
@@ -41,13 +42,10 @@ class _PropRow(QWidget):
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(int(lo * 10), int(hi * 10))
         self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.spin = QDoubleSpinBox()
+        # a value to drag sideways (Shift: faster, Ctrl: finer) or to click and type, as in After Effects
+        self.spin = ScrubField(minimum, maximum, 1, f" {unit}" if unit else "", 1.0)
         self.spin.setObjectName("value")
-        self.spin.setRange(minimum, maximum)
-        self.spin.setDecimals(2 if unit == "" else 0 if unit in ("px", "%", "\u00b0") else 2)
-        self.spin.setSuffix(f" {unit}")
-        self.spin.setFixedWidth(64)
-        self.spin.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.spin.setFixedWidth(78)
         self.prev = self._tool("\u25c0", "Previous keyframe")
         self.key = self._tool("\u25c7", "Add or remove a keyframe at the playhead")
         self.next = self._tool("\u25b6", "Next keyframe")
@@ -69,11 +67,17 @@ class _PropRow(QWidget):
         self.prev.clicked.connect(lambda: controls.jump(name, -1))
         self.next.clicked.connect(lambda: controls.jump(name, 1))
         self.spin.valueChanged.connect(self._spin_changed)
+        self.spin.scrubbing.connect(self._spin_scrubbing)
         self.slider.valueChanged.connect(lambda v: self.spin.setValue(v / 10))
 
     def _spin_changed(self, v: float) -> None:
         self.set_slider(v)
         self.controls.edit(lambda prop, t: an.set_value(prop, t, v), self.name, merge=True)
+
+    def _spin_scrubbing(self, v: float) -> None:
+        """While dragging: show the change in the preview, save it when the mouse is released."""
+        self.set_slider(v)
+        self.controls.edit(lambda prop, t: an.set_value(prop, t, v), self.name, live=True)
 
     def set_slider(self, v: float) -> None:
         self.slider.blockSignals(True)
@@ -298,7 +302,7 @@ class EffectControls(QWidget):
 
     # --- editing ----------------------------------------------------------------------------------------------
 
-    def edit(self, change, name: str, merge: bool = False) -> None:
+    def edit(self, change, name: str, merge: bool = False, live: bool = False) -> None:
         clip = self.session.selected_clip
         if clip is None:
             return
@@ -306,7 +310,10 @@ class EffectControls(QWidget):
             change(getattr(target.transform, name), self._local(target))
             if name == "speed":
                 ops.clamp_to_source(self.session.project, target)  # a faster clip must not run past the end of its file
-        self.session.commit(f"{clip.id}:{name}" if merge else None)
+        if live:
+            self.session.touch()  # preview only; the end of the drag saves it as one undo step
+        else:
+            self.session.commit(f"{clip.id}:{name}" if merge else None)
 
     def jump(self, name: str, direction: int) -> None:
         clip = self.session.selected_clip

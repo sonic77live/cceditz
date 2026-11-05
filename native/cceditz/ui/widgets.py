@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QColorDialog, QComboBox, QDoubleSpinBox, QFrame, 
                                QToolButton, QVBoxLayout, QWidget)
 
 from . import theme
+from .scrub import ScrubField
 
 
 def muted(text: str, wrap: bool = False) -> QLabel:
@@ -109,14 +110,9 @@ class NumberField(QWidget):
                  step: float = 1.0, slider: bool = True) -> None:
         super().__init__()
         self._scale = 10 ** decimals
-        self.spin = QDoubleSpinBox()
-        self.spin.setRange(minimum, maximum)
-        self.spin.setDecimals(decimals)
-        self.spin.setSingleStep(step)
-        self.spin.setSuffix(suffix)
+        self.spin = ScrubField(minimum, maximum, decimals, suffix, step)  # drag it sideways or click and type
         self.spin.setObjectName("value")
-        self.spin.setFixedWidth(64)
-        self.spin.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.spin.setFixedWidth(72)
         self.slider = QSlider(Qt.Orientation.Horizontal) if slider else None
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
@@ -130,6 +126,7 @@ class NumberField(QWidget):
             row.addStretch(1)
         row.addWidget(self.spin)
         self.spin.valueChanged.connect(self._from_spin)
+        self.spin.scrubbing.connect(self._from_spin)  # the picture follows the drag
         self.setValue(value)
 
     def value(self) -> float:
