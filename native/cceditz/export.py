@@ -259,7 +259,8 @@ class Exporter(QThread):
 
         self._processes = []
         for i in range(workers):
-            command = [sys.executable, "-m", "cceditz.segment", str(project_file), str(segments[i]), str(self.height),
+            worker = [sys.executable, "--segment"] if getattr(sys, "frozen", False) else [sys.executable, "-m", "cceditz.segment"]
+            command = [*worker, str(project_file), str(segments[i]), str(self.height),
                        str(bounds[i]), str(bounds[i + 1]), preset, crf]
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=root, env=env,
                                        creationflags=_NO_WINDOW)

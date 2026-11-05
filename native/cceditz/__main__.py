@@ -4,18 +4,26 @@ from __future__ import annotations
 
 import sys
 
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import ffmpeg
-from .ui.editor import EditorWindow
+from .ui.editor import EditorWindow, LogoTile
 from .ui.projects import ProjectsWindow
 from .ui.theme import apply_theme
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "--segment":  # a render worker of a parallel export (see export.py)
+        from .segment import main as run_segment
+        return run_segment(sys.argv[2:])
+    if sys.platform == "win32":  # its own taskbar identity, so the icon is not grouped with Python
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CCEditz.Editor")
     app = QApplication(sys.argv)
     app.setApplicationName("CCEditz")
     apply_theme(app)
+    app.setWindowIcon(QIcon(LogoTile(256).grab()))
 
     if not ffmpeg.ffmpeg_available():
         QMessageBox.critical(None, "CCEditz", "CCEditz needs ffmpeg and ffprobe.\n\nInstall them (for example with "

@@ -13,6 +13,19 @@ CCEditz.bat      (starts the editor)
 
 or `python -m cceditz` inside the environment.
 
+## Install as a real app (Windows)
+
+```
+setup.bat       (once)
+build.bat       (builds dist\CCEditz\CCEditz.exe with its own ffmpeg; takes a few minutes, about 850 MB)
+install.bat     (installs for the current user: Start menu + desktop shortcut + "Installed apps" entry)
+```
+
+The app is installed in `%LOCALAPPDATA%\Programs\CCEditz`; uninstall it from Windows' *Installed apps* (or run
+`uninstall.ps1` in that folder, add `-RemoveData` to also delete projects, stills and models). Your projects live in
+`%APPDATA%\CCEditz` and survive updates: build and install again to update. The packaged app starts its export workers
+from itself (`CCEditz.exe --segment ...`) and finds ffmpeg in its `ffmpeg` folder.
+
 ## How it works
 
 | Part | What it does |

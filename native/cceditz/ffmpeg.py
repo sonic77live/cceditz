@@ -29,9 +29,13 @@ class FFmpegMissing(RuntimeError):
 
 
 def find_tool(name: str) -> str:
-    """Path of ffmpeg / ffprobe: the CCEDITZ_FFMPEG folder if set, otherwise the PATH."""
+    """Path of ffmpeg / ffprobe: the CCEDITZ_FFMPEG folder if set, then an `ffmpeg` folder next to the program (the packaged
+    app brings its own), otherwise the PATH."""
     folder = os.environ.get("CCEDITZ_FFMPEG")
     candidates = [str(Path(folder) / name)] if folder else []
+    if getattr(sys, "frozen", False):
+        beside = Path(sys.executable).resolve().parent
+        candidates += [str(beside / "ffmpeg" / name), str(beside / name)]
     for candidate in [*candidates, name]:
         found = shutil.which(candidate)
         if found:
