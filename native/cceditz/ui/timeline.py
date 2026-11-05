@@ -183,9 +183,11 @@ class TimelineCanvas(QWidget):
         self._paint_keys(p)
         self._paint_gutter(p)
         if self.band is not None:
-            p.setPen(QPen(QColor(theme.ACCENT_HOVER), 1, Qt.PenStyle.DashLine))
-            p.setBrush(QColor(124, 108, 255, 46))
-            p.drawRect(self.band)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)  # a crisp one-pixel marquee, like After Effects
+            p.setPen(QPen(QColor(255, 255, 255, 200), 1))
+            p.setBrush(QColor(255, 255, 255, 36))
+            p.drawRect(self.band.adjusted(0.5, 0.5, -0.5, -0.5))
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         if self.ghost:
             lane, start, duration = self.ghost
