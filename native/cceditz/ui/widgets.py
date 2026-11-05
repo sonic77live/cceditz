@@ -17,6 +17,20 @@ def muted(text: str, wrap: bool = False) -> QLabel:
     return label
 
 
+def chip(text: str, handler=None, checked: bool = False, tip: str = "") -> QPushButton:
+    """A small pill that is lit when `checked`; with a handler it toggles."""
+    b = QPushButton(text)
+    b.setObjectName("chip")
+    b.setCheckable(True)
+    b.setChecked(checked)
+    b.setToolTip(tip)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    if handler is not None:
+        b.toggled.connect(handler)
+    return b
+
+
 def heading(text: str) -> QLabel:
     label = QLabel(text.upper())
     label.setObjectName("heading")
@@ -100,7 +114,7 @@ class NumberField(QWidget):
         self.spin.setDecimals(decimals)
         self.spin.setSingleStep(step)
         self.spin.setSuffix(suffix)
-        self.spin.setFixedWidth(88)
+        self.spin.setFixedWidth(76)
         self.spin.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.slider = QSlider(Qt.Orientation.Horizontal) if slider else None
         row = QHBoxLayout(self)
@@ -148,30 +162,29 @@ class Section(QFrame):
 
     def __init__(self, title: str, expanded: bool = True) -> None:
         super().__init__()
-        self.setObjectName("card")
+        self.setObjectName("section")
+        self._title = title.upper()
         self.header = QToolButton()
         self.header.setObjectName("sectionHeader")
-        self.header.setText(title.upper())
+        self.header.setText(("⌄ " if expanded else "› ") + self._title)
         self.header.setCheckable(True)
         self.header.setChecked(expanded)
-        self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
         self.header.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.header.setSizePolicy(self.header.sizePolicy().horizontalPolicy(), self.header.sizePolicy().verticalPolicy())
         self.header.toggled.connect(self._toggle)
         self.body_widget = QWidget()
         self.body = QVBoxLayout(self.body_widget)
-        self.body.setContentsMargins(0, 4, 0, 2)
-        self.body.setSpacing(8)
+        self.body.setContentsMargins(0, 2, 0, 2)
+        self.body.setSpacing(6)
         self.body_widget.setVisible(expanded)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 10)
-        layout.setSpacing(2)
+        layout.setContentsMargins(0, 0, 8, 2)
+        layout.setSpacing(0)
         layout.addWidget(self.header)
         layout.addWidget(self.body_widget)
 
     def _toggle(self, on: bool) -> None:
-        self.header.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+        self.header.setText(("⌄ " if on else "› ") + self._title)
         self.body_widget.setVisible(on)
 
     def row(self, label: str, widget: QWidget, stretch_widget: bool = True) -> QWidget:
@@ -181,7 +194,7 @@ class Section(QFrame):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
         name = muted(label)
-        name.setFixedWidth(86)
+        name.setFixedWidth(88)
         layout.addWidget(name)
         layout.addWidget(widget, 1 if stretch_widget else 0)
         if not stretch_widget:

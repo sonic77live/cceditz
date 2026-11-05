@@ -6,9 +6,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QLabel, QListWidget,
+from PySide6.QtCore import QMimeData, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
                                QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget)
 
 from .. import ffmpeg
@@ -18,8 +18,15 @@ from ..session import Session
 from . import theme
 from .timeline import ASSET_MIME
 
-THUMB = QSize(160, 90)
+THUMB = QSize(148, 84)
 MEDIA_FILTER = "Media files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mp3 *.wav *.m4a *.aac *.flac *.ogg *.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;All files (*.*)"
+
+LIST_STYLE = f"""
+QListWidget {{ background: transparent; border: none; padding: 0; }}
+QListWidget::item {{ border: 2px solid transparent; border-radius: 10px; padding: 2px; }}
+QListWidget::item:selected {{ background: transparent; border: 2px solid {theme.ACCENT_HOVER}; color: {theme.FG}; }}
+QListWidget::item:hover:!selected {{ background: transparent; }}
+"""
 
 
 class _MediaList(QListWidget):
@@ -31,12 +38,13 @@ class _MediaList(QListWidget):
         super().__init__()
         self.setViewMode(QListWidget.ViewMode.IconMode)
         self.setIconSize(THUMB)
-        self.setGridSize(QSize(176, 138))
+        self.setGridSize(QSize(158, 122))
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.setMovement(QListWidget.Movement.Static)
         self.setWordWrap(False)
         self.setSpacing(2)
+        self.setStyleSheet(LIST_STYLE)
         self.setMouseTracking(True)
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
@@ -90,34 +98,66 @@ class MediaBrowser(QWidget):
         self._thumbs: dict[str, QPixmap] = {}
         self._wanted_scrub: dict[str, float] = {}
         self._pool = ThreadPoolExecutor(max_workers=2)
+        self._filter = "all"
 
         heading = QLabel("LIBRARY")
         heading.setObjectName("heading")
-        add = QPushButton("Import…")
+        add = QPushButton("+ Import…")
         add.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         add.clicked.connect(self.import_dialog)
         top = QHBoxLayout()
         top.addWidget(heading, 1)
         top.addWidget(add)
 
+        chips = QHBoxLayout()
+        chips.setSpacing(6)
+        group = QButtonGroup(self)
+        for label, kind in (("All", "all"), ("Video", "video"), ("Audio", "audio"), ("Image", "image")):
+            chip = QPushButton(label)
+            chip.setObjectName("chip")
+            chip.setCheckable(True)
+            chip.setChecked(kind == "all")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            chip.clicked.connect(lambda _checked=False, k=kind: self._set_filter(k))
+            group.addButton(chip)
+            chips.addWidget(chip)
+        chips.addStretch(1)
+
         self.list = _MediaList()
         self.list.files_dropped.connect(self.import_files)
         self.list.hovered.connect(self._hover)
         self.list.left.connect(self._unhover)
-        hint = QLabel("Drop files here, then drag them onto the timeline.\nHover over a video to scrub through it.")
+
+        hint = QLabel("Drop files here, then drag them onto the timeline.\nHover a video to scrub through it.")
         hint.setObjectName("muted")
-        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setStyleSheet("font-size: 12px;")
+        hint_box = QFrame()
+        hint_box.setObjectName("dropHint")
+        hint_layout = QVBoxLayout(hint_box)
+        hint_layout.setContentsMargins(14, 12, 14, 12)
+        hint_layout.addWidget(hint)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(12)
         layout.addLayout(top)
+        layout.addLayout(chips)
         layout.addWidget(self.list, 1)
-        layout.addWidget(hint)
+        layout.addWidget(hint_box)
 
         self._thumbnail.connect(self._thumbnail_ready)
         self._scrubbed.connect(self._scrub_ready)
         session.changed.connect(self.refresh)
         self.refresh()
+
+    def _set_filter(self, kind: str) -> None:
+        self._filter = kind
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            asset = self.session.project.asset(item.data(Qt.ItemDataRole.UserRole))
+            item.setHidden(kind != "all" and (asset is None or asset.kind != kind))
 
     def selected_assets(self) -> list[Asset]:
         """The assets that are selected in the list (Ctrl- or Shift-click for several)."""
@@ -158,7 +198,8 @@ class MediaBrowser(QWidget):
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
             if not Path(asset.path).exists():
                 item.setForeground(QColor(theme.DANGER))
-            item.setIcon(self._thumbs.get(asset.id) or self._placeholder(asset))
+            item.setIcon(self._decorate(self._thumbs.get(asset.id) or self._placeholder(asset), asset))
+            item.setHidden(self._filter != "all" and asset.kind != self._filter)
             self.list.addItem(item)
             if asset.id not in self._thumbs:
                 self._pool.submit(self._make_thumbnail, asset)
@@ -166,13 +207,56 @@ class MediaBrowser(QWidget):
     @staticmethod
     def _placeholder(asset: Asset) -> QPixmap:
         pixmap = QPixmap(THUMB)
-        pixmap.fill(QColor("black"))
+        pixmap.fill(QColor("#0b3d33") if asset.kind == "audio" else QColor("#0b0b12"))
         p = QPainter(pixmap)
         p.setPen(QColor(theme.MUTED))
         p.setFont(QFont("Segoe UI", 28))
         p.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "♪" if asset.kind == "audio" else "…")
         p.end()
         return pixmap
+
+    @staticmethod
+    def _decorate(base: QPixmap, asset: Asset, fraction: float | None = None) -> QPixmap:
+        """Rounded corners, a kind / BPM badge, the length, and a thin progress bar while scrubbing."""
+        out = QPixmap(base.size())
+        out.fill(Qt.GlobalColor.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(out.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        clip = QPainterPath()
+        clip.addRoundedRect(box, 9, 9)
+        p.setClipPath(clip)
+        p.drawPixmap(0, 0, base)
+        small = QFont(theme.MONO_FONT, 7)
+        small.setBold(True)
+        p.setFont(small)
+
+        def pill(text: str, x: float, y: float, anchor_right: bool, fill: QColor, fg: QColor) -> None:
+            w = p.fontMetrics().horizontalAdvance(text) + 12
+            r = QRectF(x - w if anchor_right else x, y, w, 16)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fill)
+            p.drawRoundedRect(r, 5, 5)
+            p.setPen(fg)
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+
+        black = QColor(0, 0, 0, 178)
+        if asset.kind == "audio" and asset.bpm:
+            pill(f"{asset.bpm:g} BPM", 6, 6, False, QColor(theme.BEAT), QColor("#111111"))
+        else:
+            pill(asset.kind.upper(), 6, 6, False, black, QColor("white"))
+        if asset.duration:
+            seconds = round(asset.duration)
+            pill(f"{seconds // 60}:{seconds % 60:02d}", out.width() - 6, out.height() - 22, True, black, QColor("white"))
+        if fraction is not None:
+            p.fillRect(QRectF(0, out.height() - 3, out.width(), 3), QColor(255, 255, 255, 46))
+            p.fillRect(QRectF(0, out.height() - 3, out.width() * fraction, 3), QColor(theme.ACCENT_HOVER))
+        p.setClipping(False)
+        p.setPen(QPen(QColor(theme.LINE), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(box, 9, 9)
+        p.end()
+        return out
 
     def _make_thumbnail(self, asset: Asset) -> None:
         """Runs in a worker thread: gets one picture of the file."""
@@ -192,21 +276,20 @@ class MediaBrowser(QWidget):
         self._set_icon(asset_id, self._thumbs[asset_id])
 
     @staticmethod
-    def _framed(image: QImage, fraction: float | None = None) -> QPixmap:
-        """The picture centered on a black thumbnail, with a white line at `fraction` when scrubbing."""
+    def _framed(image: QImage) -> QPixmap:
+        """The picture centered on a black thumbnail."""
         pixmap = QPixmap(THUMB)
         pixmap.fill(QColor("black"))
         p = QPainter(pixmap)
         scaled = image.scaled(THUMB, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         p.drawImage((THUMB.width() - scaled.width()) // 2, (THUMB.height() - scaled.height()) // 2, scaled)
-        if fraction is not None:
-            p.setPen(QPen(QColor("white"), 2))
-            x = round(fraction * (THUMB.width() - 1))
-            p.drawLine(x, 0, x, THUMB.height())
         p.end()
         return pixmap
 
-    def _set_icon(self, asset_id: str, pixmap: QPixmap) -> None:
+    def _set_icon(self, asset_id: str, pixmap: QPixmap, fraction: float | None = None) -> None:
+        asset = self.session.project.asset(asset_id)
+        if asset is not None:
+            pixmap = self._decorate(pixmap, asset, fraction)
         for i in range(self.list.count()):
             item = self.list.item(i)
             if item.data(Qt.ItemDataRole.UserRole) == asset_id:
@@ -231,7 +314,7 @@ class MediaBrowser(QWidget):
 
     def _scrub_ready(self, asset_id: str, fraction: float, image: QImage) -> None:
         if self._wanted_scrub.get(asset_id) == fraction:
-            self._set_icon(asset_id, self._framed(image, fraction))
+            self._set_icon(asset_id, self._framed(image), fraction)
 
     def _unhover(self) -> None:
         for asset_id in list(self._wanted_scrub):

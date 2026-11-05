@@ -22,7 +22,11 @@ LINE = "#242432"
 LINE_STRONG = "#363650"
 # text
 FG = "#ececf4"
-MUTED = "#8b8ba3"
+MUTED = "#9a9ab2"
+PREVIEW_BG = "#07070b"
+OK = "#34d399"
+UI_FONT = "Inter"
+MONO_FONT = "JetBrains Mono"
 # accents
 ACCENT = "#7c6cff"
 ACCENT_HOVER = "#9388ff"
@@ -36,14 +40,14 @@ CLIP_COLORS = {"video": "#5b5ce6", "audio": "#0e9f77", "image": "#d98a1c", "text
 CHECK = (Path(__file__).parent / "check.svg").as_posix()
 
 STYLE = f"""
-* {{ font-family: "Segoe UI", "Inter", sans-serif; font-size: 13px; }}
+* {{ font-family: "Inter", "Segoe UI", sans-serif; font-size: 13px; }}
 QWidget {{ color: {FG}; }}
 QMainWindow, QDialog {{ background: {BG}; }}
 QToolTip {{ background: {RAISED}; color: {FG}; border: 1px solid {LINE_STRONG}; padding: 4px 8px; border-radius: 6px; }}
 
 /* ---- buttons ---- */
 QPushButton, QToolButton {{
-    background: {RAISED}; border: 1px solid {LINE}; border-radius: 7px; padding: 6px 12px; color: {FG};
+    background: {RAISED}; border: 1px solid {LINE}; border-radius: 8px; padding: 6px 12px; color: {FG}; font-weight: 500;
 }}
 QPushButton:hover, QToolButton:hover {{ background: {HOVER}; border-color: {LINE_STRONG}; }}
 QPushButton:pressed, QToolButton:pressed {{ background: {LINE}; }}
@@ -60,15 +64,36 @@ QToolButton#keyButton {{ border: none; background: transparent; padding: 0; colo
 QToolButton#keyButton:hover {{ color: {FG}; background: transparent; }}
 QToolButton#keyButton[animated="true"] {{ color: {ACCENT}; }}
 QToolButton#sectionHeader {{
-    border: none; background: transparent; padding: 2px 0; text-align: left; color: {MUTED};
-    font-size: 11px; font-weight: 700; letter-spacing: 1px;
+    border: none; background: transparent; padding: 8px 0 2px 0; text-align: left; color: {MUTED};
+    font-size: 11px; font-weight: 700; letter-spacing: 1.3px;
 }}
 QToolButton#sectionHeader:hover {{ color: {FG}; background: transparent; }}
 QPushButton#swatch {{ padding: 0; }}
+QPushButton#danger {{ color: {DANGER}; }}
+QPushButton#round {{ background: {ACCENT}; border: 1px solid {ACCENT}; border-radius: 21px; padding: 0; color: white; }}
+QPushButton#round:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
+QPushButton#round:disabled {{ background: {LINE}; border-color: {LINE}; color: #6a6a80; }}
+
+/* ---- chips: small pills that switch something on or off ---- */
+QPushButton#chip {{ background: {RAISED}; border: 1px solid {LINE}; border-radius: 13px; padding: 0 10px; min-height: 24px;
+    max-height: 24px; color: {MUTED}; font-size: 12px; font-weight: 400; }}
+QPushButton#chip:hover {{ border-color: {LINE_STRONG}; color: {FG}; }}
+QPushButton#chip:checked {{ background: {ACCENT_SOFT}; border-color: {ACCENT}; color: white; }}
+QPushButton#chip[flat="true"] {{ background: {RAISED}; border-color: {LINE}; }}
+QLabel#chipLabel {{ background: {RAISED}; border: 1px solid {LINE}; border-radius: 13px; padding: 3px 10px; color: {FG}; font-size: 12px; }}
+QLabel#mono, QLabel#timecode {{ font-family: "{MONO_FONT}", "Consolas", monospace; }}
+QLabel#timecode {{ font-size: 22px; font-weight: 500; }}
 
 /* ---- cards ---- */
 QFrame#card {{ background: {SURFACE}; border: 1px solid {LINE}; border-radius: 10px; }}
 QFrame#card QLabel {{ background: transparent; }}
+QFrame#section {{ background: transparent; border: none; }}
+QFrame#section QLabel {{ background: transparent; }}
+QFrame#dropHint {{ background: transparent; border: 1.5px dashed {LINE_STRONG}; border-radius: 10px; }}
+QFrame#panelBar {{ background: {SURFACE}; border-bottom: 1px solid {LINE}; }}
+QFrame#transport {{ background: {SURFACE}; border-top: 1px solid {LINE}; }}
+QFrame#previewBar {{ background: {PREVIEW_BG}; }}
+QWidget#previewBg {{ background: {PREVIEW_BG}; }}
 
 /* ---- inputs ---- */
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
@@ -77,6 +102,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
 }}
 QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover, QPlainTextEdit:hover {{ border-color: {LINE_STRONG}; }}
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{ border-color: {ACCENT}; }}
+QDoubleSpinBox, QSpinBox {{ font-family: "{MONO_FONT}", "Consolas", monospace; font-size: 12px; }}
 QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{ width: 0; border: none; }}
 QComboBox {{ padding-right: 4px; }}
 QComboBox QAbstractItemView {{
@@ -94,7 +120,7 @@ QCheckBox::indicator:hover {{ border-color: {ACCENT}; }}
 QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url({CHECK}); }}
 QSlider::groove:horizontal {{ background: {LINE_STRONG}; height: 4px; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
-QSlider::handle:horizontal {{ background: #ffffff; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+QSlider::handle:horizontal {{ background: #ffffff; width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; }}
 QSlider::handle:horizontal:hover {{ background: {ACCENT_HOVER}; }}
 
 /* ---- lists ---- */
@@ -106,11 +132,11 @@ QListWidget#effectList::indicator {{ width: 15px; height: 15px; border-radius: 4
 QListWidget#effectList::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url({CHECK}); }}
 
 /* ---- tabs ---- */
-QTabWidget::pane {{ border: none; border-top: 1px solid {LINE}; background: {BG}; }}
-QTabBar {{ background: {BG}; }}
+QTabWidget::pane {{ border: none; border-top: 1px solid {LINE}; background: {SURFACE}; }}
+QTabBar {{ background: {SURFACE}; }}
 QTabBar::tab {{
-    background: transparent; color: {MUTED}; padding: 9px 14px 8px 14px; margin-right: 2px;
-    border: none; border-bottom: 2px solid transparent; font-weight: 600;
+    background: transparent; color: {MUTED}; padding: 12px 12px 11px 12px; margin-right: 2px;
+    border: none; border-bottom: 2px solid transparent; font-weight: 500; font-size: 12.5px;
 }}
 QTabBar::tab:hover {{ color: {FG}; }}
 QTabBar::tab:selected {{ color: {FG}; border-bottom: 2px solid {ACCENT}; }}
@@ -133,16 +159,16 @@ QProgressBar::chunk {{ background: {ACCENT}; border-radius: 5px; }}
 /* ---- labels ---- */
 QLabel {{ background: transparent; }}
 QLabel#muted {{ color: {MUTED}; }}
-QLabel#title {{ font-size: 24px; font-weight: 700; }}
+QLabel#title {{ font-size: 34px; font-weight: 800; }}
+QLabel#kicker {{ color: {ACCENT_HOVER}; font-size: 11px; font-weight: 700; letter-spacing: 1.8px; }}
 QLabel#heading {{ color: {MUTED}; font-size: 11px; font-weight: 700; letter-spacing: 1.2px; }}
 QFrame#header {{ background: {SURFACE}; border-bottom: 1px solid {LINE}; }}
-QFrame#transport {{ background: transparent; }}
 """
 
 
 def apply_theme(app: QApplication) -> None:
     app.setStyle("Fusion")
-    app.setFont(QFont("Segoe UI", 10))
+    app.setFont(QFont(UI_FONT, 10))
     palette = QPalette()
     palette.setColor(QPalette.ColorRole.Window, QColor(BG))
     palette.setColor(QPalette.ColorRole.WindowText, QColor(FG))
