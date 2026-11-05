@@ -528,7 +528,7 @@ class PanelTests(unittest.TestCase):
         controls.volume.spin.setValue(50)
         live = s.project.find_clip(clip.id)
         self.assertEqual((live.blend, live.fit, live.fade_in, live.volume), ("screen", "fill", 0.5, 0.5))
-        self.assertTrue(controls.rows["rot_x"].isVisibleTo(controls))
+        self.assertTrue(controls.transform_3d.isVisibleTo(controls))
         editor.close()
 
 

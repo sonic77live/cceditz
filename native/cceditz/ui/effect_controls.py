@@ -113,12 +113,6 @@ class EffectControls(QWidget):
         for name in ("x", "y", "scale", "rotation", "opacity"):
             transform.body.addWidget(self.rows[name])
         column.addWidget(transform)
-        self.transform_3d = Section("3D")
-        for name in ("rot_x", "rot_y"):
-            self.transform_3d.body.addWidget(self.rows[name])
-        self.transform_3d.body.addWidget(muted("Tilt and turn with perspective. Keyframe them for flips and card spins.", wrap=True))
-        column.addWidget(self.transform_3d)
-
         self.speed_section = Section("Speed")
         self.speed_section.body.addWidget(self.rows["speed"])
         self.speed_chips = ChipGroup(["Ease", *SPEED_CHIPS])
@@ -146,7 +140,13 @@ class EffectControls(QWidget):
         self.layer_section.body.addWidget(self.layer_note)
         column.addWidget(self.layer_section)
 
-        self.audio_section = Section("Sound")
+        self.transform_3d = Section("3D tilt & turn", expanded=False)
+        for name in ("rot_x", "rot_y"):
+            self.transform_3d.body.addWidget(self.rows[name])
+        self.transform_3d.body.addWidget(muted("Tilt and turn with perspective. Keyframe them for flips and card spins.", wrap=True))
+        column.addWidget(self.transform_3d)
+
+        self.audio_section = Section("Sound", expanded=False)
         self.volume = NumberField(0, 300, 100, 0, " %")
         self.volume.valueChanged.connect(lambda v: self._set_attr("volume", v / 100, f"volume"))
         self.audio_section.row("Volume", self.volume)

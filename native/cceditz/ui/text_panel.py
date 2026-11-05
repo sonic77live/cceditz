@@ -73,9 +73,7 @@ class TextPanel(QWidget):
         for attr, label in (("uppercase", "CAPS"), ("bold", "Bold"), ("italic", "Italic")):
             flags.addWidget(self._check(attr, label))
         flags.addStretch(1)
-        font.body.addWidget(flags_widget)
         font.row("Letter space", self._num("letter_spacing", -20, 200, 0, ""))
-        font.row("Line height", self._num("line_height", 0.5, 2.5, 2, "×", 0.05))
         font.row("Slant", self._num("skew", -45, 45, 0, "°"))
         column.addWidget(font)
 
@@ -101,7 +99,6 @@ class TextPanel(QWidget):
         swatch_box.setLayout(swatches)
         swatches.setContentsMargins(0, 0, 0, 0)
         fill.body.addWidget(swatch_box)
-        fill.row("Angle", self._num("gradient_angle", 0, 360, 0, "°"))
         column.addWidget(fill)
 
         # --- outline, glow, 3D
@@ -109,10 +106,8 @@ class TextPanel(QWidget):
         outline.body.addWidget(self._slider_swatch("Outline 1", "stroke_width", 0, 200, 0, "", "stroke_color", "Outline color"))
         outline.body.addWidget(self._slider_swatch("Outline 2", "outline2_width", 0, 100, 0, "", "outline2_color", "Second outline color"))
         outline.body.addWidget(self._slider_swatch("Glow", "glow_radius", 0, 300, 0, "", "glow_color", "Glow color"))
-        outline.row("Glow strength", self._num("glow_strength", 0, 100, 0, " %"))
         outline.body.addWidget(self._slider_swatch("3D depth", "depth", 0, 200, 0, "", "depth_color", "Side color", True))
         outline.row("3D direction", self._num("extrude_angle", 0, 360, 0, "°"))
-        outline.body.addWidget(self._check("shadow", "Drop shadow"))
         column.addWidget(outline)
 
         # --- animation
@@ -129,8 +124,6 @@ class TextPanel(QWidget):
         animation.body.addSpacing(4)
         animation.body.addWidget(self.per)
         animation.body.addWidget(self._check("anim_out", "Play backwards at the end"))
-        animation.row("Takes", self._num("anim_time", 0.05, 3, 2, " s", 0.05))
-        animation.row("Delay", self._num("anim_stagger", 0, 0.5, 2, " s", 0.01))
         motion = QLabel("MOTION")
         motion.setObjectName("heading")
         animation.body.addWidget(motion)
@@ -138,11 +131,21 @@ class TextPanel(QWidget):
         self.loop_chips.picked.connect(lambda n: self._chip("loop", self.loop_chips, n))
         self._fields["loop"] = ("chips", self.loop_chips)
         animation.body.addWidget(self.loop_chips)
-        animation.row("Amount", self._num("loop_amount", 0, 100, 0, " %"))
         kick = self._num("beat_amount", 0, 100, 0, " %")
         animation.body.addWidget(labelled("Kick on beat", kick, 88, theme.BEAT))
-        animation.row("Kick on", self._seg("beat", ["off", "beats", "hits"]))
         column.addWidget(animation)
+
+        more = Section("More", expanded=False)
+        more.body.addWidget(flags_widget)
+        more.row("Line height", self._num("line_height", 0.5, 2.5, 2, "×", 0.05))
+        more.row("Gradient angle", self._num("gradient_angle", 0, 360, 0, "°"))
+        more.row("Glow strength", self._num("glow_strength", 0, 100, 0, " %"))
+        more.body.addWidget(self._check("shadow", "Drop shadow"))
+        more.row("Takes", self._num("anim_time", 0.05, 3, 2, " s", 0.05))
+        more.row("Delay", self._num("anim_stagger", 0, 0.5, 2, " s", 0.01))
+        more.row("Motion amount", self._num("loop_amount", 0, 100, 0, " %"))
+        more.row("Kick on", self._seg("beat", ["off", "beats", "hits"]))
+        column.addWidget(more)
         column.addStretch(1)
 
         self.scroll = scroll_area(self.body)
