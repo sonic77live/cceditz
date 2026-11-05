@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QToolButton, QVBoxLayout, QWidget
 
 from ..frames import timecode
 from ..session import Session
@@ -16,6 +16,8 @@ class PreviewWidget(QWidget):
         super().__init__()
         self.session = session
         self.setMinimumSize(320, 180)
+        self.zoom = 1.0          # 1 = as large as fits
+        self.safe_area = False   # draw the title-safe frame
         session.player.picture_changed.connect(self.update)
 
     def paintEvent(self, _event) -> None:
@@ -25,7 +27,7 @@ class PreviewWidget(QWidget):
 
         # The composition is the largest box with the project's aspect ratio that fits.
         space = QRectF(self.rect()).adjusted(20, 20, -20, -20)
-        scale = min(space.width() / project.width, space.height() / project.height)
+        scale = min(space.width() / project.width, space.height() / project.height) * self.zoom
         w, h = project.width * scale, project.height * scale
         box = QRectF(space.center().x() - w / 2, space.center().y() - h / 2, w, h)
 
@@ -38,6 +40,10 @@ class PreviewWidget(QWidget):
         p.setPen(QPen(QColor(255, 255, 255, 38), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(box.adjusted(-0.5, -0.5, 0.5, 0.5))
+        if self.safe_area:
+            safe = QRectF(box.center().x() - w * 0.45, box.center().y() - h * 0.45, w * 0.9, h * 0.9)
+            p.setPen(QPen(QColor(255, 255, 255, 110), 1, Qt.PenStyle.DashLine))
+            p.drawRect(safe)
 
 
 class PreviewPanel(QWidget):
@@ -82,6 +88,21 @@ class PreviewPanel(QWidget):
         top.setFixedHeight(44)
         top_row = QHBoxLayout(top)
         top_row.setContentsMargins(16, 0, 16, 0)
+        self.fit_button = QPushButton("Fit  ▾")
+        self.fit_button.setObjectName("chip")
+        self.fit_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        fit_menu = QMenu(self.fit_button)
+        for label, zoom in (("Fit", 1.0), ("75 %", 0.75), ("50 %", 0.5)):
+            fit_menu.addAction(label).triggered.connect(lambda _=False, l=label, z=zoom: self._set_zoom(l, z))
+        self.fit_button.setMenu(fit_menu)
+        self.safe_button = QPushButton("Safe area")
+        self.safe_button.setObjectName("chip")
+        self.safe_button.setCheckable(True)
+        self.safe_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.safe_button.toggled.connect(self._set_safe)
+        top_row.setSpacing(10)
+        top_row.addWidget(self.fit_button)
+        top_row.addWidget(self.safe_button)
         top_row.addStretch(1)
         top_row.addWidget(self.info_label)
 
@@ -127,6 +148,15 @@ class PreviewPanel(QWidget):
         player.playing_changed.connect(lambda playing: self.play.setText("❚❚" if playing else "▶"))
         session.changed.connect(self._update_labels)
         self._update_labels()
+
+    def _set_zoom(self, label: str, zoom: float) -> None:
+        self.fit_button.setText(f"{label}  ▾")
+        self.preview.zoom = zoom
+        self.preview.update()
+
+    def _set_safe(self, on: bool) -> None:
+        self.preview.safe_area = on
+        self.preview.update()
 
     def _update_labels(self, *_args) -> None:
         project, player = self.session.project, self.session.player

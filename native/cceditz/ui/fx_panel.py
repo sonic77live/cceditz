@@ -13,7 +13,10 @@ from .. import fxlooks
 from ..model import Clip, Effect, new_id
 from ..session import Session
 from . import theme
-from .widgets import ColorButton, NumberField, Section, button, icon_button, muted, panel_layout, scroll_area
+from PySide6.QtWidgets import QPushButton
+
+from .controls import ChipGroup, FlowLayout, Segmented
+from .widgets import ColorButton, NumberField, Section, button, icon_button, muted, panel_layout, scroll_area, set_dot
 
 WINDOW_SHORT = {"always": "always", "start": "at start", "end": "at end", "beats": "on beats", "hits": "on hits"}
 
@@ -26,16 +29,15 @@ class FXPanel(QWidget):
         self._keep_editor = False
         self._selected_effect: str | None = None
 
-        self.title = muted("")
         outer = panel_layout(self, "Effects")
-        outer.itemAt(0).layout().addWidget(self.title)
+        self.header_extra.setStyleSheet(f"font-size: 11px; padding: 2px 7px; border-radius: 5px; background: {theme.RAISED};")
 
         self.empty = muted("Select a clip on the timeline to give it effects. An adjustment layer (+ Adjust) applies "
                            "its effects to everything below it.", wrap=True)
         self.body = QWidget()
         column = QVBoxLayout(self.body)
         column.setContentsMargins(0, 0, 8, 0)
-        column.setSpacing(10)
+        column.setSpacing(4)
 
         # --- add buttons
         add = QToolButton()
@@ -63,6 +65,23 @@ class FXPanel(QWidget):
         bar.addStretch(1)
         column.addLayout(bar)
 
+        # --- looks and transitions as chips
+        looks_section = Section("Looks · replaces the stack")
+        self.look_chips = ChipGroup(list(fxlooks.LOOKS))
+        self.look_chips.picked.connect(self._look_chip)
+        looks_section.body.addWidget(self.look_chips)
+        column.addWidget(looks_section)
+        transitions_section = Section("Transitions · start or end of a clip")
+        self.transition_chips = ChipGroup(list(fxlooks.TRANSITIONS))
+        self.transition_chips.picked.connect(lambda n: self._transition_chip(n))
+        transitions_section.body.addWidget(self.transition_chips)
+        column.addWidget(transitions_section)
+
+        stack_title = Section("Effect stack")
+        self.stack_section = stack_title
+        stack_title._title = "EFFECT STACK"
+        column.addWidget(stack_title)
+
         # --- the stack
         self.list = QListWidget()
         self.list.setObjectName("effectList")
@@ -71,7 +90,7 @@ class FXPanel(QWidget):
         self.list.setMaximumHeight(190)
         self.list.currentRowChanged.connect(self._row_changed)
         self.list.itemChanged.connect(self._item_toggled)
-        column.addWidget(self.list)
+        stack_title.body.addWidget(self.list)
         tools = QHBoxLayout()
         tools.setSpacing(4)
         self.up = icon_button("▲", lambda: self._move(-1), "Move up (applied earlier)")
@@ -83,7 +102,10 @@ class FXPanel(QWidget):
         tools.addStretch(1)
         self.stack_hint = muted("", wrap=False)
         tools.addWidget(self.stack_hint)
-        column.addLayout(tools)
+        tools_box = QWidget()
+        tools_box.setLayout(tools)
+        tools.setContentsMargins(0, 0, 0, 0)
+        stack_title.body.addWidget(tools_box)
 
         # --- the selected effect
         self.editor = Section("Effect")
@@ -95,8 +117,8 @@ class FXPanel(QWidget):
         self.amount = NumberField(0, 100, 50, 0, " %")
         self.amount.valueChanged.connect(lambda v: self._set("amount", v))
         self.editor.row("Amount", self.amount)
-        self.window_box = QComboBox()
-        for key, label in fx.WINDOWS:
+        self.window_box = Segmented()
+        for key, label in (("always", "Always"), ("start", "Start"), ("end", "End"), ("beats", "Beat"), ("hits", "Hit")):
             self.window_box.addItem(label, key)
         self.window_box.activated.connect(lambda _: self._set("window", self.window_box.currentData()))
         self.editor.row("When", self.window_box)
@@ -111,6 +133,34 @@ class FXPanel(QWidget):
         self.params_layout.setSpacing(8)
         self.editor.body.addWidget(self.params_host)
         column.addWidget(self.editor)
+
+        library = Section("Effect library · ~30")
+        for group in fx.GROUPS:
+            line = QWidget()
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(10)
+            name = muted(group)
+            name.setFixedWidth(52)
+            name.setAlignment(Qt.AlignmentFlag.AlignTop)
+            name.setStyleSheet("font-size: 11.5px; padding-top: 4px;")
+            row.addWidget(name)
+            holder = QWidget()
+            flow = FlowLayout(holder, 0)
+            names = [n for n, spec in fx.SPECS.items() if spec.group == group]
+            for i, effect_name in enumerate(names):
+                item = QPushButton(effect_name + ("   ·" if i < len(names) - 1 else ""))
+                item.setObjectName("flat")
+                item.setCursor(Qt.CursorShape.PointingHandCursor)
+                item.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                item.setStyleSheet(f"QPushButton {{ color: {theme.MUTED}; padding: 4px 3px; font-size: 12px; }} "
+                                   f"QPushButton:hover {{ color: {theme.FG}; }}")
+                item.setToolTip(fx.SPECS[effect_name].info)
+                item.clicked.connect(lambda _=False, n=effect_name: self._add(n))
+                flow.addWidget(item)
+            row.addWidget(holder, 1)
+            library.body.addWidget(line)
+        column.addWidget(library)
         column.addStretch(1)
 
         outer.addWidget(self.empty)
@@ -163,12 +213,19 @@ class FXPanel(QWidget):
         clip = self._clip()
         self.empty.setVisible(clip is None)
         self.scroll.setVisible(clip is not None)
-        self.title.setText("")
         if clip is None:
+            self.header_name.setText("Effects")
+            self.header_extra.setText("")
+            self.header_extra.hide()
+            set_dot(self, None)
             return
         kinds = {"adjust": "Adjustment layer", "text": "Text", "solid": "Solid"}
         asset = self.session.project.asset(clip.asset_id) if clip.type == "media" else None
-        self.title.setText(kinds.get(clip.type) or (asset.name[:28] if asset else "Clip"))
+        self.header_name.setText(kinds.get(clip.type) or (asset.name[:28] if asset else "Clip"))
+        self.header_extra.setText("affects everything below")
+        self.header_extra.setVisible(clip.type == "adjust")
+        set_dot(self, theme.CLIP_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else "video")))
+        self.stack_section.header.setText(f"⌄ EFFECT STACK · {len(clip.effects)}")
         self._building = True
         previous = self._selected_effect
         self.list.clear()
@@ -304,6 +361,14 @@ class FXPanel(QWidget):
         fxlooks.apply_look(clip, name)
         self._selected_effect = clip.effects[0].id if clip.effects else None
         self._commit()
+
+    def _look_chip(self, name: str) -> None:
+        self._look(name)
+        self.look_chips.set_current(name)
+
+    def _transition_chip(self, name: str) -> None:
+        self._transition(name, "start")
+        self.transition_chips.set_current(name)
 
     def _transition(self, name: str, where: str) -> None:
         clip = self._clip()

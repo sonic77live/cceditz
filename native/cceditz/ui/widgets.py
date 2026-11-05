@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QColorDialog, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSlider,
+from PySide6.QtWidgets import (QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSlider,
                                QToolButton, QVBoxLayout, QWidget)
 
 from . import theme
@@ -114,7 +114,8 @@ class NumberField(QWidget):
         self.spin.setDecimals(decimals)
         self.spin.setSingleStep(step)
         self.spin.setSuffix(suffix)
-        self.spin.setFixedWidth(76)
+        self.spin.setObjectName("value")
+        self.spin.setFixedWidth(64)
         self.spin.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.slider = QSlider(Qt.Orientation.Horizontal) if slider else None
         row = QHBoxLayout(self)
@@ -160,8 +161,11 @@ class NumberField(QWidget):
 class Section(QFrame):
     """A titled block that can be folded away. Put widgets into `body`."""
 
-    def __init__(self, title: str, expanded: bool = True) -> None:
+    label_width = 88
+
+    def __init__(self, title: str, expanded: bool = True, label_width: int = 88) -> None:
         super().__init__()
+        self.label_width = label_width
         self.setObjectName("section")
         self._title = title.upper()
         self.header = QToolButton()
@@ -194,7 +198,7 @@ class Section(QFrame):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
         name = muted(label)
-        name.setFixedWidth(88)
+        name.setFixedWidth(self.label_width)
         layout.addWidget(name)
         layout.addWidget(widget, 1 if stretch_widget else 0)
         if not stretch_widget:
@@ -208,21 +212,41 @@ def scroll_area(inner: QWidget) -> QScrollArea:
     area.setWidgetResizable(True)
     area.setFrameShape(QFrame.Shape.NoFrame)
     area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    for combo in inner.findChildren(QComboBox):  # long entries must not make the panel wider than its tab
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(6)
     area.setWidget(inner)
     return area
 
 
-def panel_layout(widget: QWidget, title: str, subtitle: str = "") -> QVBoxLayout:
-    """The standard frame of a side panel: margins and a heading."""
+def panel_layout(widget: QWidget, title: str | None, subtitle: str = "") -> QVBoxLayout:
+    """The standard frame of a side panel: margins and, if `title` is given, a header row with a colored square, the name
+    (`widget.header_name`) and something small on the right (`widget.header_extra`)."""
     layout = QVBoxLayout(widget)
-    layout.setContentsMargins(18, 10, 8, 12)
+    layout.setContentsMargins(18, 4, 8, 12)
     layout.setSpacing(8)
     top = QHBoxLayout()
-    name = QLabel(title)
-    name.setStyleSheet("font-weight: 600; font-size: 13px;")
-    top.addWidget(name)
+    top.setSpacing(10)
+    widget.header_dot = QLabel()
+    widget.header_dot.setFixedSize(10, 10)
+    widget.header_name = QLabel(title or "")
+    widget.header_name.setStyleSheet("font-weight: 600; font-size: 13px;")
+    widget.header_extra = QLabel(subtitle)
+    widget.header_extra.setObjectName("muted")
+    widget.header_extra.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 11.5px;")
+    top.addWidget(widget.header_dot)
+    top.addWidget(widget.header_name)
     top.addStretch(1)
-    if subtitle:
-        top.addWidget(muted(subtitle))
-    layout.addLayout(top)
+    top.addWidget(widget.header_extra)
+    header = QWidget()
+    header.setLayout(top)
+    top.setContentsMargins(0, 10, 0, 2)
+    widget.header_row = header
+    header.setVisible(title is not None)
+    layout.addWidget(header)
+    set_dot(widget, None)
     return layout
+
+
+def set_dot(widget: QWidget, color: str | None) -> None:
+    widget.header_dot.setStyleSheet(f"background: {color or theme.LINE_STRONG}; border-radius: 3px;")

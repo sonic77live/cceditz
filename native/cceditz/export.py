@@ -95,6 +95,7 @@ def encoder_command(size: tuple[int, int], fps: int, preset: str, crf: str, out:
 
 class Exporter(QThread):
     progress = Signal(float)   # 0..1
+    workers_progress = Signal(object)  # 0..1 for each render process
     finished_ok = Signal(str)  # path of the finished file
     failed = Signal(str)
     cancelled = Signal()
@@ -270,6 +271,7 @@ class Exporter(QThread):
                 if self._cancel:
                     raise _Cancelled
                 self.progress.emit(min(0.97, sum(done) / frames * 0.97))
+                self.workers_progress.emit([min(1.0, done[i] / max(1, bounds[i + 1] - bounds[i])) for i in range(workers)])
                 time.sleep(0.15)
         finally:
             for p in self._processes:

@@ -6,41 +6,61 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QMessageBox, QSlider, QToolButton, QVBoxLayout, QWidget
 
+from .controls import ChipGroup, Segmented
+
 from .. import animation as an
 from .. import edit_ops as ops
 from .. import fx
 from ..compositor import BLEND_MODES, FIT_MODES
 from ..session import Session
 from . import theme
-from .widgets import ColorButton, NumberField, Section, button, muted, panel_layout, scroll_area
+from .widgets import ColorButton, NumberField, Section, button, muted, panel_layout, scroll_area, set_dot
+
+
+SLIDER_RANGE = {"x": (-2000, 2000), "y": (-2000, 2000), "scale": (0, 200), "rotation": (-180, 180), "opacity": (0, 100),
+                "rot_x": (-180, 180), "rot_y": (-180, 180), "speed": (0, 200)}
+
+
+SPEED_CHIPS = {"Slow-mo dip": "Slow-mo dip at playhead", "Fast-slow-fast": "Fast - slow - fast at playhead",
+               "Freeze frame": "Freeze frame at playhead", "Dip on every beat": "Slow-mo dip on every beat"}
 
 
 class _PropRow(QWidget):
+    """label | slider | value | diamond (lit when animated); keyframe navigation appears while animated."""
+
     def __init__(self, name: str, label: str, unit: str, minimum: float, maximum: float, controls: "EffectControls") -> None:
         super().__init__()
         self.name = name
         self.controls = controls
+        self.setFixedHeight(30)
 
-        self.stopwatch = self._tool("○", "Animate: add a keyframe at the playhead")
         self.label = QLabel(label)
         self.label.setObjectName("muted")
+        self.label.setFixedWidth(88)
+        lo, hi = SLIDER_RANGE.get(name, (minimum, maximum))
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(int(lo * 10), int(hi * 10))
+        self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.spin = QDoubleSpinBox()
+        self.spin.setObjectName("value")
         self.spin.setRange(minimum, maximum)
-        self.spin.setDecimals(2)
+        self.spin.setDecimals(2 if unit == "" else 0 if unit in ("px", "%", "\u00b0") else 2)
         self.spin.setSuffix(f" {unit}")
-        self.spin.setFixedWidth(104)
+        self.spin.setFixedWidth(64)
         self.spin.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.prev = self._tool("◀", "Previous keyframe")
-        self.key = self._tool("◇", "Add or remove a keyframe at the playhead")
-        self.next = self._tool("▶", "Next keyframe")
+        self.prev = self._tool("\u25c0", "Previous keyframe")
+        self.key = self._tool("\u25c7", "Add or remove a keyframe at the playhead")
+        self.next = self._tool("\u25b6", "Next keyframe")
+        self.stopwatch = self._tool("\u25c7", "Animate: add a keyframe at the playhead")
+        self.stopwatch.setFixedSize(22, 22)
 
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(2)
-        row.addWidget(self.stopwatch)
-        row.addWidget(self.label, 1)
+        row.setSpacing(10)
+        row.addWidget(self.label)
+        row.addWidget(self.slider, 1)
         row.addWidget(self.spin)
-        row.addSpacing(4)
+        row.addWidget(self.stopwatch)
         for b in (self.prev, self.key, self.next):
             row.addWidget(b)
 
@@ -48,7 +68,17 @@ class _PropRow(QWidget):
         self.key.clicked.connect(lambda: controls.edit(lambda prop, t: an.toggle_key(prop, t), name))
         self.prev.clicked.connect(lambda: controls.jump(name, -1))
         self.next.clicked.connect(lambda: controls.jump(name, 1))
-        self.spin.valueChanged.connect(lambda v: controls.edit(lambda prop, t: an.set_value(prop, t, v), name, merge=True))
+        self.spin.valueChanged.connect(self._spin_changed)
+        self.slider.valueChanged.connect(lambda v: self.spin.setValue(v / 10))
+
+    def _spin_changed(self, v: float) -> None:
+        self.set_slider(v)
+        self.controls.edit(lambda prop, t: an.set_value(prop, t, v), self.name, merge=True)
+
+    def set_slider(self, v: float) -> None:
+        self.slider.blockSignals(True)
+        self.slider.setValue(int(round(v * 10)))
+        self.slider.blockSignals(False)
 
     @staticmethod
     def _tool(text: str, tip: str) -> QToolButton:
@@ -56,7 +86,7 @@ class _PropRow(QWidget):
         b.setText(text)
         b.setToolTip(tip)
         b.setAutoRaise(True)
-        b.setFixedSize(26, 26)
+        b.setFixedSize(22, 22)
         b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         b.setObjectName("keyButton")
         return b
@@ -68,9 +98,7 @@ class EffectControls(QWidget):
         self.session = session
         self._loading = False
 
-        self.title = muted("")
         outer = panel_layout(self, "Clip")
-        outer.itemAt(0).layout().addWidget(self.title)
         self.empty = muted("Select a clip on the timeline to edit its properties.", wrap=True)
         outer.addWidget(self.empty)
 
@@ -93,7 +121,10 @@ class EffectControls(QWidget):
 
         self.speed_section = Section("Speed")
         self.speed_section.body.addWidget(self.rows["speed"])
-        self.speed_section.body.addWidget(muted("100 % is normal. Animate it (the circle) for speed ramps; the sound follows.", wrap=True))
+        self.speed_chips = ChipGroup(["Ease", *SPEED_CHIPS])
+        self.speed_chips.set_current(None)
+        self.speed_chips.picked.connect(self._speed_chip)
+        self.speed_section.body.addWidget(self.speed_chips)
         column.addWidget(self.speed_section)
 
         self.layer_section = Section("Layer")
@@ -102,8 +133,8 @@ class EffectControls(QWidget):
             self.blend_box.addItem(name.capitalize(), name)
         self.blend_box.activated.connect(lambda _: self._set_attr("blend", self.blend_box.currentData()))
         self.layer_section.row("Blend", self.blend_box)
-        self.fit_box = QComboBox()
-        for name, label in (("fit", "Fit inside"), ("fill", "Fill (crop)"), ("stretch", "Stretch"), ("blur", "Blurred background")):
+        self.fit_box = Segmented()
+        for name, label in (("fill", "Fill"), ("blur", "Blur fill"), ("fit", "Contain"), ("stretch", "Stretch")):
             self.fit_box.addItem(label, name)
         self.fit_box.activated.connect(lambda _: self._set_attr("fit", self.fit_box.currentData()))
         self.fit_row = self.layer_section.row("Fit", self.fit_box)
@@ -183,7 +214,9 @@ class EffectControls(QWidget):
         self.empty.setVisible(clip is None)
         self.scroll.setVisible(clip is not None)
         if clip is None:
-            self.title.setText("")
+            self.header_name.setText("Clip")
+            self.header_extra.setText("")
+            set_dot(self, None)
             return
         project = self.session.project
         asset = project.asset(clip.asset_id) if clip.type == "media" else None
@@ -191,7 +224,9 @@ class EffectControls(QWidget):
         visual = clip.type != "adjust" and not (asset is not None and asset.kind == "audio")
         sounds = asset is not None and (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio))
         names = {"text": "Text", "solid": "Solid", "adjust": "Adjustment layer"}
-        self.title.setText(names.get(clip.type) or (asset.name[:30] if asset else "Clip"))
+        self.header_name.setText(names.get(clip.type) or (asset.name[:30] if asset else "Clip"))
+        self.header_extra.setText(f"{clip.start:.1f}s \u2192 {clip.end:.1f}s")
+        set_dot(self, theme.CLIP_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else "video")))
 
         self._loading = True
         self.speed_section.setVisible(timed)
@@ -219,7 +254,8 @@ class EffectControls(QWidget):
                 row.spin.blockSignals(True)
                 row.spin.setValue(an.value_at(prop, local))
                 row.spin.blockSignals(False)
-            row.stopwatch.setText("●" if animated else "○")
+            row.stopwatch.setText("\u25c6" if animated else "\u25c7")
+            row.set_slider(an.value_at(prop, local))
             row.stopwatch.setProperty("animated", animated)
             row.stopwatch.style().unpolish(row.stopwatch)
             row.stopwatch.style().polish(row.stopwatch)
@@ -275,6 +311,19 @@ class EffectControls(QWidget):
     def _apply_beat_effect(self) -> None:
         name, project, strength = self.beat_combo.currentText(), self.session.project, float(self.strength.value())
         self._apply_to(lambda c: fx.apply_beat_effect(project, c, name, fx.beats_in_clip(project, c), strength))
+
+    def _speed_chip(self, name: str) -> None:
+        clip = self.session.selected_clip
+        if clip is None:
+            return
+        if name == "Ease":
+            for key in clip.transform.speed.keys:
+                key.ease = "ease"
+            self.session.commit()
+        else:
+            self.ramp_combo.setCurrentText(SPEED_CHIPS[name])
+            self._apply_ramp()
+        self.speed_chips.set_current(None)
 
     def _apply_ramp(self) -> None:
         clip, project = self.session.selected_clip, self.session.project

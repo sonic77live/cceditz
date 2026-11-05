@@ -7,8 +7,8 @@ import subprocess
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QButtonGroup, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QButtonGroup, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ..export import QUALITY, Exporter
@@ -91,6 +91,45 @@ class _PresetCard(QPushButton):
         p.setFont(font)
         p.setPen(QColor(theme.FG))
         p.drawText(QRectF(2, 48, r.width() - 2, 24), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, self._name)
+
+
+class WorkerBars(QWidget):
+    """One column per render process, filling from the bottom as it draws its part of the video."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._values: list[float] = []
+        self.setFixedHeight(58)
+
+    def set_values(self, values: list[float]) -> None:
+        self._values = list(values)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        n = len(self._values)
+        if not n:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        gap = 6
+        width = (self.width() - gap * (n - 1)) / n
+        for i, value in enumerate(self._values):
+            x = i * (width + gap)
+            box = QRectF(x, 0, width, 36)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(theme.LINE_STRONG))
+            p.drawRoundedRect(box, 5, 5)
+            fill = QRectF(x, 36 * (1 - value), width, 36 * value)
+            clip = QPainterPath()
+            clip.addRoundedRect(box, 5, 5)
+            p.setClipPath(clip)
+            p.setBrush(QColor(theme.OK if value >= 0.999 else theme.ACCENT))
+            p.drawRect(fill)
+            p.setClipping(False)
+            p.setPen(QColor(theme.MUTED))
+            font = QFont(theme.MONO_FONT, 7)
+            p.setFont(font)
+            p.drawText(QRectF(x, 40, width, 16), Qt.AlignmentFlag.AlignCenter, f"W{i + 1}")
 
 
 class CompositionDialog(QDialog):
@@ -321,6 +360,9 @@ class ExportDialog(QDialog):
         render_layout.addLayout(line)
         render_layout.addWidget(self.bar)
         render_layout.addWidget(self.status)
+        self.worker_bars = WorkerBars()
+        self.worker_bars.hide()
+        render_layout.addWidget(self.worker_bars)
         self.render_box = render
 
         self.start_button = QPushButton("Export…")
@@ -344,6 +386,19 @@ class ExportDialog(QDialog):
         buttons.addWidget(self.close_button)
         buttons.addWidget(self.start_button)
 
+        default = Path.home() / "Videos" / f"{project.name}.mp4"
+        self.path_edit = QLineEdit(str(default))
+        self.path_edit.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 12px;")
+        self.browse_button = QPushButton("Browse…")
+        self.browse_button.clicked.connect(self._browse)
+        save_row = QHBoxLayout()
+        save_row.setSpacing(8)
+        save_row.addWidget(self.path_edit, 1)
+        save_row.addWidget(self.browse_button)
+        save_box = QWidget()
+        save_box.setLayout(save_row)
+        save_row.setContentsMargins(0, 0, 0, 0)
+
         options = QHBoxLayout()
         options.setSpacing(16)
         options.addLayout(_field("Resolution", self.resolution), 1)
@@ -354,6 +409,7 @@ class ExportDialog(QDialog):
         layout.setSpacing(22)
         layout.addLayout(head)
         layout.addLayout(options)
+        layout.addLayout(_field("Save to", save_box))
         layout.addWidget(render)
         layout.addStretch(1)
         layout.addLayout(buttons)
@@ -365,13 +421,23 @@ class ExportDialog(QDialog):
         if project.duration() <= 0:
             QMessageBox.information(self, "Export", "The timeline is empty.")
             return
-        default = Path.home() / "Videos" / f"{project.name}.mp4"
-        path, _ = QFileDialog.getSaveFileName(self, "Save video", str(default), "MP4 video (*.mp4)")
+        path = self.path_edit.text().strip()
+        if not path:
+            self._browse()
+            path = self.path_edit.text().strip()
         if not path:
             return
+        if not path.lower().endswith(".mp4"):
+            path += ".mp4"
+            self.path_edit.setText(path)
+        if Path(path).exists() and QMessageBox.question(self, "Export", f"{Path(path).name} already exists. Replace it?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._path = path
         self.exporter = Exporter(project, path, int(self.resolution.currentData()), self.quality.currentText())
         self.exporter.progress.connect(self._progress)
+        self.exporter.workers_progress.connect(self._workers)
         self.exporter.finished_ok.connect(self._finished)
         self.exporter.failed.connect(self._failed)
         self.exporter.cancelled.connect(lambda: self._idle("Export cancelled."))
@@ -380,7 +446,16 @@ class ExportDialog(QDialog):
         self.status.setText("Long exports are split into segments and drawn by parallel workers.")
         self.exporter.start()
 
+    def _browse(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save video", self.path_edit.text(), "MP4 video (*.mp4)")
+        if path:
+            self.path_edit.setText(path)
+
     def _busy(self, busy: bool) -> None:
+        self.path_edit.setEnabled(not busy)
+        self.browse_button.setEnabled(not busy)
+        if not busy:
+            self.worker_bars.hide()
         self.render_box.setVisible(busy or bool(self.status.text()))
         self.bar.setVisible(busy)
         self.percent.setVisible(busy)
@@ -392,6 +467,11 @@ class ExportDialog(QDialog):
         self.resolution.setEnabled(not busy)
         self.quality.setEnabled(not busy)
         self.show_button.hide()
+
+    def _workers(self, values) -> None:
+        self.worker_bars.setVisible(len(values) > 1)
+        self.worker_bars.set_values(values)
+        self.status.setText(f"Long exports are split into segments and drawn by {len(values)} parallel workers.")
 
     def _progress(self, fraction: float) -> None:
         self.bar.setValue(int(fraction * 1000))

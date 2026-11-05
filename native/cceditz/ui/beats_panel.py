@@ -6,7 +6,8 @@ from typing import Callable
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QMessageBox, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from .. import autoedit
 from .. import beats as beat_tools
@@ -16,6 +17,9 @@ from ..frames import snap_to_frame
 from ..model import Asset
 from ..session import Session
 from .job import Job
+from .. import fx
+from . import theme
+from .controls import BarStrip, ChipGroup, Segmented, Stat, labelled
 from .widgets import Section, button, muted, panel_layout, scroll_area
 
 
@@ -29,6 +33,22 @@ def _pair(*widgets: QWidget) -> QWidget:
     return holder
 
 
+class EverySeg(Segmented):
+    """Cut on every 1st, 2nd, 4th or 8th beat. Reads and writes the number, like a spin box."""
+
+    VALUES = [1, 2, 4, 8]
+
+    def __init__(self) -> None:
+        super().__init__(["1st", "2nd", "4th", "8th"])
+        self._data = list(self.VALUES)
+
+    def value(self) -> int:
+        return int(self.currentData())
+
+    def setValue(self, value: int) -> None:
+        self.setCurrentIndex(min(range(len(self.VALUES)), key=lambda i: abs(self.VALUES[i] - value)))
+
+
 class BeatsPanel(QWidget):
     def __init__(self, session: Session, selected_assets: Callable[[], list[Asset]] | None = None) -> None:
         super().__init__()
@@ -37,80 +57,151 @@ class BeatsPanel(QWidget):
         self._job: Job | None = None
         self._listed = None
 
-        outer = panel_layout(self, "Beat sync")
+        outer = panel_layout(self, None)
         body = QWidget()
         column = QVBoxLayout(body)
         column.setContentsMargins(0, 0, 8, 0)
-        column.setSpacing(10)
+        column.setSpacing(2)
+        mono = f"font-family: '{theme.MONO_FONT}', Consolas;"
 
         # --- the music
-        music = Section("1 · The music")
+        music = Section("1 · The music", label_width=96)
         self.source = QComboBox()
         self.source.currentIndexChanged.connect(self._update)
-        music.body.addWidget(self.source)
+        music.row("Song", self.source)
         self.analyze_button = button("Analyze beats", self.analyze, primary=True)
-        music.body.addWidget(self.analyze_button)
-        self.status = muted("", wrap=True)
-        music.body.addWidget(self.status)
         self.half_button = button("÷ 2", lambda: self._rework(beat_tools.half_time), "Wrong tempo? Use every second beat")
         self.double_button = button("× 2", lambda: self._rework(beat_tools.double_time), "Wrong tempo? Add a beat between every two beats")
-        self.earlier_button = button("◀ 1 frame", lambda: self._nudge(-1), "Shift all beats one frame earlier")
-        self.later_button = button("1 frame ▶", lambda: self._nudge(1), "Shift all beats one frame later")
-        music.body.addWidget(_pair(self.half_button, self.double_button, self.earlier_button, self.later_button))
-        self.align_button = button("Put the nearest beat at the playhead", self._align_to_playhead,
-                                   "Fine tuning: move the playhead to where you hear a beat, then click")
-        music.body.addWidget(self.align_button)
+        for b in (self.analyze_button, self.half_button, self.double_button):
+            b.setFixedHeight(32)
+        for b in (self.half_button, self.double_button):
+            b.setStyleSheet(mono)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addWidget(self.analyze_button, 1)
+        actions.addWidget(self.half_button)
+        actions.addWidget(self.double_button)
+        actions_box = QWidget()
+        actions_box.setLayout(actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        music.body.addWidget(actions_box)
+        self.stat_bpm, self.stat_beats, self.stat_hits = Stat("BPM", theme.BEAT), Stat("beats"), Stat("strong hits")
+        stats = QHBoxLayout()
+        stats.setSpacing(8)
+        for stat in (self.stat_bpm, self.stat_beats, self.stat_hits):
+            stats.addWidget(stat, 1)
+        stats_box = QWidget()
+        stats_box.setLayout(stats)
+        stats.setContentsMargins(0, 2, 0, 0)
+        music.body.addWidget(stats_box)
+        self.strip = BarStrip()
+        music.body.addWidget(self.strip)
+        self.status = muted("", wrap=True)
+        self.status.setStyleSheet("font-size: 11.5px;")
+        music.body.addWidget(self.status)
+        self.snap_chip = QPushButton("Snap to beats")
+        self.snap_chip.setObjectName("chip")
+        self.snap_chip.setCheckable(True)
+        self.snap_chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.snap_chip.setChecked(session.project.snap_beats)
+        self.snap_chip.toggled.connect(self._snap_toggled)
+        snap_note = muted("Beats show as yellow lines through all lanes.", wrap=True)
+        snap_note.setStyleSheet("font-size: 12px;")
+        snap_row = QHBoxLayout()
+        snap_row.setSpacing(8)
+        snap_row.addWidget(self.snap_chip)
+        snap_row.addWidget(snap_note, 1)
+        snap_box = QWidget()
+        snap_box.setLayout(snap_row)
+        snap_row.setContentsMargins(0, 2, 0, 0)
+        music.body.addWidget(snap_box)
         column.addWidget(music)
 
         # --- cut to the beat
-        cut = Section("2 · Cut to the beat")
-        self.kind = QComboBox()
+        cut = Section("2 · Cut to the beat", label_width=96)
+        self.kind = Segmented()
         self.kind.addItem("beats", "beats")
-        self.kind.addItem("hits (kicks, snares, …)", "hits")
-        self.every = QSpinBox()
-        self.every.setRange(1, 16)
-        self.every.setValue(1)
-        self.every.setPrefix("every ")
-        self.every.setSuffix(" beat(s)")
-        cut.body.addWidget(_pair(self.kind, self.every))
+        self.kind.addItem("hits (kicks, snares…)", "hits")
+        cut.row("Cut on", self.kind)
+        self.every = EverySeg()
+        cut.row("Every", self.every)
         self.cut_button = button("Cut selected clip to the beat", self._cut_selected,
                                  "Splits the selected clip on the beats of the music on the timeline")
         self.snap_button = button("Move selected clip's start to a beat", self._snap_selected)
-        cut.body.addWidget(self.cut_button)
-        cut.body.addWidget(self.snap_button)
+        for b in (self.cut_button, self.snap_button):
+            b.setFixedHeight(32)
+            cut.body.addWidget(b)
+        cap = muted("On every beat · keys an effect exactly on each beat")
+        cap.setStyleSheet("font-size: 12px; margin-top: 6px;")
+        cut.body.addWidget(cap)
+        self.beat_chips = ChipGroup(list(fx.BEAT_EFFECTS))
+        self.beat_chips.picked.connect(self._beat_chip)
+        cut.body.addWidget(self.beat_chips)
         column.addWidget(cut)
 
         # --- automatic
-        auto = Section("3 · Auto edit")
-        auto.body.addWidget(muted("Select one or more videos in the Media tab (Ctrl-click for several), then build a "
-                                  "montage with a new scene on every beat.", wrap=True))
+        auto = Section("3 · Auto edit", label_width=96)
+        hint = muted("Select videos in your media (Ctrl-click for several).", wrap=True)
+        hint.setStyleSheet("font-size: 12px;")
+        auto.body.addWidget(hint)
         self.shuffle = QComboBox()
         self.shuffle.addItem("Scenes in random order", True)
         self.shuffle.addItem("Scenes in order", False)
-        auto.body.addWidget(_pair(self.shuffle))
-        self.montage_button = button("Build montage on the beat", self._montage, "Uses the Cut settings above for the beat spacing")
+        auto.row("Scenes", self.shuffle)
+        self.montage_button = button("Build montage on the beat", self._montage, "Uses the Cut settings above for the beat spacing", True)
+        self.montage_button.setFixedHeight(32)
         auto.body.addWidget(self.montage_button)
+
+        def combo_row(combo: QComboBox, label: str, handler, tip: str) -> QWidget:
+            b = button(label, handler, tip)
+            b.setFixedSize(112, 32)
+            line = QWidget()
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 6, 0, 0)
+            row.setSpacing(8)
+            row.addWidget(combo, 1)
+            row.addWidget(b)
+            return line
+
         self.transition_box = QComboBox()
         self.transition_box.addItems(fxlooks.TRANSITIONS)
-        auto.body.addWidget(muted("Transition on every cut"))
-        auto.body.addWidget(_pair(self.transition_box, button("Add", self._transitions, "Puts the transition on both sides of every cut")))
+        auto.body.addWidget(combo_row(self.transition_box, "Add on every cut", self._transitions,
+                                      "Puts the transition on both sides of every cut"))
         self.pack_box = QComboBox()
         self.pack_box.addItems(fxlooks.LOOKS)
-        auto.body.addWidget(muted("Beat pack: a look over the whole edit"))
-        auto.body.addWidget(_pair(self.pack_box, button("Add", self._beat_pack, "Adds an adjustment layer with the look over everything")))
+        auto.body.addWidget(combo_row(self.pack_box, "Add beat pack", self._beat_pack,
+                                      "Adds an adjustment layer with the look over everything"))
         column.addWidget(auto)
 
         # --- fine tuning
         tune = Section("Frame lock", expanded=False)
+        box = QFrame()
+        box.setObjectName("box")
+        box_layout = QVBoxLayout(box)
+        box_layout.setContentsMargins(12, 12, 12, 12)
+        box_layout.setSpacing(8)
+        self.earlier_button = button("◂ 1 frame", lambda: self._nudge(-1), "Shift all beats one frame earlier")
+        self.later_button = button("1 frame ▸", lambda: self._nudge(1), "Shift all beats one frame later")
+        nudge = QHBoxLayout()
+        nudge.setSpacing(8)
+        for b in (self.earlier_button, self.later_button):
+            b.setStyleSheet(mono)
+            nudge.addWidget(b, 1)
+        nudge_box = QWidget()
+        nudge_box.setLayout(nudge)
+        nudge.setContentsMargins(0, 0, 0, 0)
+        box_layout.addWidget(nudge_box)
+        self.align_button = button("Put the nearest beat at the playhead", self._align_to_playhead,
+                                   "Fine tuning: move the playhead to where you hear a beat, then click")
+        box_layout.addWidget(self.align_button)
         self.lock_button = button("Lock music tempo to the frame grid", self._lock_tempo,
                                   "Changes the speed of the selected music clip by a tiny amount, so that every beat falls exactly on a frame")
-        tune.body.addWidget(self.lock_button)
+        box_layout.addWidget(self.lock_button)
         self.lock_info = muted("", wrap=True)
-        tune.body.addWidget(self.lock_info)
+        self.lock_info.setStyleSheet("font-size: 11.5px;")
+        box_layout.addWidget(self.lock_info)
+        tune.body.addWidget(box)
         column.addWidget(tune)
-
-        column.addWidget(muted("Beats show as yellow lines on the timeline and clips snap to them. Effects set to "
-                               "“On every beat” (FX tab) fire exactly on those frames.", wrap=True))
         column.addStretch(1)
         outer.addWidget(scroll_area(body), 1)
 
@@ -168,16 +259,41 @@ class BeatsPanel(QWidget):
                 self.status.setText(f"{asset.bpm:g} BPM · {len(asset.beats)} beats · {len(asset.hits)} hits{shift}")
             else:
                 self.status.setText("Not analyzed yet.")
+        self.stat_bpm.set(f"{asset.bpm:g}" if analyzed else "–")
+        self.stat_beats.set(str(len(asset.beats)) if analyzed else "–")
+        self.stat_hits.set(str(len(asset.hits)) if analyzed else "–")
+        self.strip.set_beats(len(asset.beats) if analyzed else 0)
         project = self.session.project
         music_on_timeline = len(ops.project_beats(project)) > 0
         clip = self.session.selected_clip
         for b in (self.cut_button, self.snap_button):
             b.setEnabled(music_on_timeline and clip is not None)
+        self.beat_chips.setEnabled(music_on_timeline and clip is not None)
+        self.snap_chip.blockSignals(True)
+        self.snap_chip.setChecked(project.snap_beats)
+        self.snap_chip.blockSignals(False)
         for b in (self.montage_button,):
             b.setEnabled(music_on_timeline)
         selected_asset = project.asset(clip.asset_id) if clip is not None and clip.type == "media" else None
         self.lock_button.setEnabled(bool(selected_asset and selected_asset.beats))
+        self.lock_button.setText("Lock music tempo to the frame grid")
         self._update_lock_info(selected_asset)
+
+    def _snap_toggled(self, on: bool) -> None:
+        if self.session.project.snap_beats != on:
+            self.session.project.snap_beats = on
+            self.session.commit()
+
+    def _beat_chip(self, name: str) -> None:
+        clip, project = self.session.selected_clip, self.session.project
+        if clip is not None:
+            try:
+                fx.apply_beat_effect(project, clip, name, fx.beats_in_clip(project, clip), 50.0)
+            except ValueError as error:
+                QMessageBox.information(self, "Beats", str(error))
+            else:
+                self.session.commit()
+        self.beat_chips.set_current(None)
 
     def _update_lock_info(self, asset: Asset | None) -> None:
         if not asset or not asset.beats:

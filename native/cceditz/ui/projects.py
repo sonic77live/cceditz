@@ -5,8 +5,9 @@ from __future__ import annotations
 from datetime import datetime
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMessageBox,
+from PySide6.QtCore import QRectF
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMessageBox,
                                QPushButton, QVBoxLayout, QWidget)
 
 from .. import ffmpeg, storage
@@ -90,6 +91,61 @@ def _card(project) -> QFrame:
     return card
 
 
+STARTS = [("Phonk drift", "Zoom, shake, RGB split on every beat", 265, 300),
+          ("Ronaldo / sports", "Punchy colour, glow, sharp hits", 215, 190),
+          ("Movie trailer", "Letterbox, cool grade, grain", 200, 230),
+          ("Auto montage", "Drop clips, cut on the beat", 150, 180)]
+
+
+class _StartCard(QAbstractButton):
+    """A way to begin: a colored card with a name and one line about it."""
+
+    def __init__(self, name: str, sub: str, hue_a: int, hue_b: int) -> None:
+        super().__init__()
+        self.name, self.sub, self.hues = name, sub, (hue_a, hue_b)
+        self.setFixedHeight(96)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setSizePolicy(self.sizePolicy().horizontalPolicy(), self.sizePolicy().verticalPolicy())
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        clip = QPainterPath()
+        clip.addRoundedRect(r, 12, 12)
+        p.setClipPath(clip)
+        g = QLinearGradient(r.topLeft(), r.bottomRight())
+        g.setColorAt(0, QColor.fromHsl(self.hues[0] % 360, 140, 62))
+        g.setColorAt(1, QColor.fromHsl(self.hues[1] % 360, 150, 26))
+        p.fillRect(r, g)
+        shade = QLinearGradient(r.bottomLeft(), r.topLeft())
+        shade.setColorAt(0, QColor(0, 0, 0, 166))
+        shade.setColorAt(0.7, QColor(0, 0, 0, 0))
+        p.fillRect(r, shade)
+        p.setClipping(False)
+        p.setPen(QPen(QColor(theme.ACCENT_HOVER if self.underMouse() else theme.LINE), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, 12, 12)
+        title = QFont("Inter", 10)
+        title.setBold(True)
+        p.setFont(title)
+        p.setPen(QColor("white"))
+        p.drawText(QRectF(r.left() + 14, r.bottom() - 46, r.width() - 28, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.name)
+        p.setFont(QFont("Inter", 9))
+        p.setPen(QColor("#d6d6e6"))
+        p.drawText(QRectF(r.left() + 14, r.bottom() - 28, r.width() - 28, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   self.fontMetrics().elidedText(self.sub, Qt.TextElideMode.ElideRight, int(r.width() - 28)))
+
+    def enterEvent(self, e) -> None:
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e) -> None:
+        self.update()
+        super().leaveEvent(e)
+
+
 class _CardList(QListWidget):
     """Projects as cards in a grid, three to a row."""
 
@@ -166,6 +222,14 @@ class ProjectsWindow(QWidget):
         head.addLayout(column, 1)
         head.addWidget(new, 0, Qt.AlignmentFlag.AlignBottom)
 
+        starts = QHBoxLayout()
+        starts.setSpacing(14)
+        for name, sub, a, b in STARTS:
+            card = _StartCard(name, sub, a, b)
+            card.setToolTip(f"Start a new project called “{name}”")
+            card.clicked.connect(lambda _=False, n=name: self._start(n))
+            starts.addWidget(card, 1)
+
         section = QLabel("YOUR PROJECTS")
         section.setObjectName("heading")
         section.setStyleSheet("font-size: 12px; letter-spacing: 1.4px;")
@@ -203,8 +267,9 @@ class ProjectsWindow(QWidget):
 
         body = QVBoxLayout()
         body.setContentsMargins(40, 32, 40, 12)
-        body.setSpacing(24)
+        body.setSpacing(28)
         body.addLayout(head)
+        body.addLayout(starts)
         body.addLayout(buttons)
         body.addWidget(self.list, 1)
         body.addWidget(self.empty, 1)
@@ -237,6 +302,9 @@ class ProjectsWindow(QWidget):
     def _selected_id(self) -> str | None:
         items = self.list.selectedItems()
         return items[0].data(Qt.ItemDataRole.UserRole) if items else None
+
+    def _start(self, name: str) -> None:
+        self.open_project.emit(storage.create_project(name))
 
     def new_project(self) -> None:
         name, ok = QInputDialog.getText(self, "New project", "Project name:")

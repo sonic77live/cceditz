@@ -87,6 +87,15 @@ QLabel#timecode {{ font-size: 22px; font-weight: 500; }}
 /* ---- cards ---- */
 QFrame#card {{ background: {SURFACE}; border: 1px solid {LINE}; border-radius: 10px; }}
 QFrame#card QLabel {{ background: transparent; }}
+QFrame#segmented {{ background: {BG}; border: 1px solid {LINE}; border-radius: 8px; }}
+QPushButton#seg {{ background: transparent; border: none; border-radius: 6px; padding: 5px 6px; color: {MUTED}; font-size: 12px; font-weight: 400; }}
+QPushButton#seg:hover {{ color: {FG}; background: transparent; }}
+QPushButton#seg:checked {{ background: {HOVER}; color: {FG}; }}
+QFrame#stat {{ background: {BG}; border: 1px solid {LINE}; border-radius: 10px; }}
+QFrame#stat QLabel {{ background: transparent; }}
+QFrame#box {{ background: {BG}; border: 1px solid {LINE}; border-radius: 10px; }}
+QFrame#box QLabel {{ background: transparent; }}
+QPushButton#flat {{ background: transparent; border: none; padding: 0; }}
 QFrame#section {{ background: transparent; border: none; }}
 QFrame#section QLabel {{ background: transparent; }}
 QFrame#dropHint {{ background: transparent; border: 1.5px dashed {LINE_STRONG}; border-radius: 10px; }}
@@ -102,6 +111,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
 }}
 QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover, QPlainTextEdit:hover {{ border-color: {LINE_STRONG}; }}
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{ border-color: {ACCENT}; }}
+QDoubleSpinBox#value {{ background: transparent; border: none; padding: 0; }}
 QDoubleSpinBox, QSpinBox {{ font-family: "{MONO_FONT}", "Consolas", monospace; font-size: 12px; }}
 QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{ width: 0; border: none; }}
 QComboBox {{ padding-right: 4px; }}

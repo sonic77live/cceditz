@@ -56,6 +56,7 @@ class TimelineCanvas(QWidget):
         super().__init__()
         self.session = session
         self.pps = 80.0           # pixels per second
+        self.show_keys = True     # the keyframe rows under the lanes
         self.scroll_x = 0.0
         self.ghost: tuple[int, float, float] | None = None  # (lane, start, duration) while dragging media over
         self.snap_line: float | None = None
@@ -132,7 +133,7 @@ class TimelineCanvas(QWidget):
 
     def _animated_rows(self):
         clip = self.session.selected_clip
-        if clip is None:
+        if clip is None or not self.show_keys:
             return []
         rows = []
         for name, label, *_ in an.PROPS:
@@ -727,6 +728,15 @@ class TimelinePanel(QWidget):
         self.snap_beats.toggled.connect(self._snap_beats_toggled)
         bar.addWidget(self.snap_beats)
         self.session = session
+        self.keys_chip = QPushButton("Keyframes")
+        self.keys_chip.setObjectName("chip")
+        self.keys_chip.setCheckable(True)
+        self.keys_chip.setChecked(True)
+        self.keys_chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.keys_chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.keys_chip.setToolTip("Show the keyframe rows of the selected clip under the lanes")
+        self.keys_chip.toggled.connect(self._keys_toggled)
+        bar.addWidget(self.keys_chip)
         bar.addStretch(1)
         zoom_label = QLabel("Zoom")
         zoom_label.setObjectName("muted")
@@ -749,6 +759,10 @@ class TimelinePanel(QWidget):
 
         self.canvas.keys_selected.connect(self._keys_selected)
         self._keys_selected(0)
+
+    def _keys_toggled(self, on: bool) -> None:
+        self.canvas.show_keys = on
+        self.canvas.update()
 
     def _snap_beats_toggled(self, on: bool) -> None:
         if self.session.project.snap_beats != on:

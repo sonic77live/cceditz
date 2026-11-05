@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QCheckBox, QComboBox, QFontComboBox, QHBoxLayout, QPlainTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFontComboBox, QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
 from .. import textfx, textstyles
 from ..session import Session
-from .widgets import ColorButton, NumberField, Section, button, muted, panel_layout, scroll_area
+from . import theme
+from .controls import ChipGroup, LookGrid, Segmented, labelled
+from .widgets import ColorButton, NumberField, Section, muted, panel_layout, scroll_area, set_dot
 
 
 class TextPanel(QWidget):
@@ -19,38 +21,34 @@ class TextPanel(QWidget):
         self._fields: dict[str, tuple[str, QWidget]] = {}  # style attribute -> (kind, widget)
 
         outer = panel_layout(self, "Text")
+        set_dot(self, theme.CLIP_COLORS["text"])
         self.empty = muted("Select a text clip, or add one with + Text on the timeline.", wrap=True)
         outer.addWidget(self.empty)
 
         self.body = QWidget()
         column = QVBoxLayout(self.body)
         column.setContentsMargins(0, 0, 8, 0)
-        column.setSpacing(10)
+        column.setSpacing(2)
 
         self.text_edit = QPlainTextEdit()
-        self.text_edit.setFixedHeight(70)
+        self.text_edit.setFixedHeight(48)
+        self.text_edit.setStyleSheet("font-weight: 700;")
         self.text_edit.setPlaceholderText("Type your text…")
         self.text_edit.textChanged.connect(self._text_edited)
+        column.addSpacing(6)
         column.addWidget(self.text_edit)
 
-        self.group_box = QCheckBox("Change all captions of this group together")
+        self.group_box = QCheckBox("Edit all captions together")
         self.group_box.setChecked(True)
         self.group_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         column.addWidget(self.group_box)
 
-        # --- looks
+        # --- looks: one click applies the whole look
         looks = Section("Look")
-        self.look_box = QComboBox()
-        self.look_box.addItems(textstyles.looks(session.project))
-        apply_row = QHBoxLayout()
-        apply_row.addWidget(self.look_box, 1)
-        apply_row.addWidget(button("Apply", self._apply_look, "Replaces the style and effects of the text"))
-        holder = QWidget()
-        holder.setLayout(apply_row)
-        apply_row.setContentsMargins(0, 0, 0, 0)
-        looks.body.addWidget(holder)
-        looks.body.addWidget(muted("Looks set the font, colors, 3D, glow, letter animation and effects in one go. "
-                                   "Everything below can be changed afterwards.", wrap=True))
+        self.looks = textstyles.looks(session.project)
+        self.look_grid = LookGrid(self.looks, "Aa", 5, 46)
+        self.look_grid.picked.connect(self._apply_look)
+        looks.body.addWidget(self.look_grid)
         column.addWidget(looks)
 
         # --- font
@@ -59,8 +57,15 @@ class TextPanel(QWidget):
         self.font_box.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.font_box.currentFontChanged.connect(lambda f: self._style("font", f.family()))
         self._fields["font"] = ("font", self.font_box)
-        font.body.addWidget(self.font_box)
-        font.row("Size", self._num("size", 4, 1500, 0, " px"))
+        size = self._num("size", 4, 1500, 0, " px", slider=False)
+        pair = QHBoxLayout()
+        pair.setSpacing(8)
+        pair.addWidget(self.font_box, 1)
+        pair.addWidget(size)
+        holder = QWidget()
+        holder.setLayout(pair)
+        pair.setContentsMargins(0, 0, 0, 0)
+        font.body.addWidget(holder)
         flags = QHBoxLayout()
         flags_widget = QWidget()
         flags_widget.setLayout(flags)
@@ -69,53 +74,74 @@ class TextPanel(QWidget):
             flags.addWidget(self._check(attr, label))
         flags.addStretch(1)
         font.body.addWidget(flags_widget)
-        font.row("Letter space", self._num("letter_spacing", -20, 200, 0, " px"))
+        font.row("Letter space", self._num("letter_spacing", -20, 200, 0, ""))
         font.row("Line height", self._num("line_height", 0.5, 2.5, 2, "×", 0.05))
-        font.row("Slant", self._num("skew", -45, 45, 0, " °"))
+        font.row("Slant", self._num("skew", -45, 45, 0, "°"))
         column.addWidget(font)
 
         # --- fill
         fill = Section("Fill")
-        fill.row("Type", self._choice("fill_mode", textfx.GRADIENTS))
-        fill.row("Color", self._color("color", "Text color"), False)
-        fill.row("Second color", self._color("color2", "Second color"), False)
-        fill.row("Angle", self._num("gradient_angle", 0, 360, 0, " °"))
+        self.fill_mode = Segmented()
+        for name in textfx.GRADIENTS:
+            self.fill_mode.addItem(name.capitalize(), name)
+        self.fill_mode.activated.connect(lambda _=0: self._style("fill_mode", self.fill_mode.currentData()))
+        self._fields["fill_mode"] = ("seg", self.fill_mode)
+        fill.body.addWidget(self.fill_mode)
+        swatches = QHBoxLayout()
+        swatches.setSpacing(8)
+        for attr, title in (("color", "Text color"), ("color2", "Second color")):
+            button = self._color(attr, title)
+            button.setFixedSize(24, 24)
+            swatches.addWidget(button)
+        hint = muted("Top → bottom")
+        hint.setStyleSheet("font-size: 12px; margin-left: 6px;")
+        swatches.addWidget(hint)
+        swatches.addStretch(1)
+        swatch_box = QWidget()
+        swatch_box.setLayout(swatches)
+        swatches.setContentsMargins(0, 0, 0, 0)
+        fill.body.addWidget(swatch_box)
+        fill.row("Angle", self._num("gradient_angle", 0, 360, 0, "°"))
         column.addWidget(fill)
 
-        # --- outline
+        # --- outline, glow, 3D
         outline = Section("Outline & shadow")
-        outline.row("Width", self._num("stroke_width", 0, 200, 0, " px"))
-        outline.row("Color", self._color("stroke_color", "Outline color"), False)
-        outline.row("2nd width", self._num("outline2_width", 0, 100, 0, " px"))
-        outline.row("2nd color", self._color("outline2_color", "Second outline color"), False)
+        outline.body.addWidget(self._slider_swatch("Outline 1", "stroke_width", 0, 200, 0, "", "stroke_color", "Outline color"))
+        outline.body.addWidget(self._slider_swatch("Outline 2", "outline2_width", 0, 100, 0, "", "outline2_color", "Second outline color"))
+        outline.body.addWidget(self._slider_swatch("Glow", "glow_radius", 0, 300, 0, "", "glow_color", "Glow color"))
+        outline.row("Glow strength", self._num("glow_strength", 0, 100, 0, " %"))
+        outline.body.addWidget(self._slider_swatch("3D depth", "depth", 0, 200, 0, "", "depth_color", "Side color", True))
+        outline.row("3D direction", self._num("extrude_angle", 0, 360, 0, "°"))
         outline.body.addWidget(self._check("shadow", "Drop shadow"))
         column.addWidget(outline)
 
-        # --- glow and 3D
-        glow = Section("Glow")
-        glow.row("Radius", self._num("glow_radius", 0, 300, 0, " px"))
-        glow.row("Strength", self._num("glow_strength", 0, 100, 0, " %"))
-        glow.row("Color", self._color("glow_color", "Glow color"), False)
-        column.addWidget(glow)
-        depth = Section("3D")
-        depth.row("Depth", self._num("depth", 0, 200, 0, " px"))
-        depth.row("Direction", self._num("extrude_angle", 0, 360, 0, " °"))
-        depth.row("Side color", self._color("depth_color", "Side color", allow_empty=True), False)
-        depth.body.addWidget(muted("Tilt or turn the whole text in 3D with “3D tilt” / “3D turn” in the Clip tab.", wrap=True))
-        column.addWidget(depth)
-
         # --- animation
         animation = Section("Letter animation")
-        animation.row("Appear", self._choice("anim", textfx.INTROS))
-        animation.row("Per", self._choice("anim_by", ["char", "word", "line"]))
+        self.anim_chips = ChipGroup([n for n in textfx.INTROS if n != "None"])
+        self.anim_chips.picked.connect(lambda n: self._chip("anim", self.anim_chips, n))
+        self._fields["anim"] = ("chips", self.anim_chips)
+        animation.body.addWidget(self.anim_chips)
+        self.per = Segmented()
+        for name, label in (("char", "Per letter"), ("word", "Per word"), ("line", "Per line")):
+            self.per.addItem(label, name)
+        self.per.activated.connect(lambda _=0: self._style("anim_by", self.per.currentData()))
+        self._fields["anim_by"] = ("seg", self.per)
+        animation.body.addSpacing(4)
+        animation.body.addWidget(self.per)
+        animation.body.addWidget(self._check("anim_out", "Play backwards at the end"))
         animation.row("Takes", self._num("anim_time", 0.05, 3, 2, " s", 0.05))
         animation.row("Delay", self._num("anim_stagger", 0, 0.5, 2, " s", 0.01))
-        animation.body.addWidget(self._check("anim_out", "Play backwards at the end of the clip"))
-        animation.row("Motion", self._choice("loop", textfx.LOOPS))
+        motion = QLabel("MOTION")
+        motion.setObjectName("heading")
+        animation.body.addWidget(motion)
+        self.loop_chips = ChipGroup([n for n in textfx.LOOPS if n != "None"])
+        self.loop_chips.picked.connect(lambda n: self._chip("loop", self.loop_chips, n))
+        self._fields["loop"] = ("chips", self.loop_chips)
+        animation.body.addWidget(self.loop_chips)
         animation.row("Amount", self._num("loop_amount", 0, 100, 0, " %"))
-        animation.row("Kick", self._choice("beat", ["off", "beats", "hits"]))
-        animation.row("Kick size", self._num("beat_amount", 0, 100, 0, " %"))
-        animation.body.addWidget(muted("“Kick” makes the text pop on every beat or hit of the music (Beats tab).", wrap=True))
+        kick = self._num("beat_amount", 0, 100, 0, " %")
+        animation.body.addWidget(labelled("Kick on beat", kick, 88, theme.BEAT))
+        animation.row("Kick on", self._seg("beat", ["off", "beats", "hits"]))
         column.addWidget(animation)
         column.addStretch(1)
 
@@ -127,8 +153,9 @@ class TextPanel(QWidget):
 
     # --- field factories -------------------------------------------------------------------------------------------
 
-    def _num(self, attr: str, minimum: float, maximum: float, decimals: int, suffix: str, step: float = 1.0) -> NumberField:
-        field = NumberField(minimum, maximum, 0, decimals, suffix, step)
+    def _num(self, attr: str, minimum: float, maximum: float, decimals: int, suffix: str, step: float = 1.0,
+             slider: bool = True) -> NumberField:
+        field = NumberField(minimum, maximum, 0, decimals, suffix, step, slider)
         field.valueChanged.connect(lambda v: self._style(attr, v))
         self._fields[attr] = ("num", field)
         return field
@@ -139,11 +166,21 @@ class TextPanel(QWidget):
         self._fields[attr] = ("color", field)
         return field
 
-    def _choice(self, attr: str, items: list[str]) -> QComboBox:
-        box = QComboBox()
-        box.addItems(items)
-        box.activated.connect(lambda _=0: self._style(attr, box.currentText()))
-        self._fields[attr] = ("choice", box)
+    def _slider_swatch(self, label: str, attr: str, lo: float, hi: float, decimals: int, suffix: str, color_attr: str,
+                       color_title: str, allow_empty: bool = False) -> QWidget:
+        """label | slider | value | color square, like the rows of the design."""
+        number = self._num(attr, lo, hi, decimals, suffix)
+        swatch = self._color(color_attr, color_title, allow_empty)
+        swatch.setFixedSize(22, 22)
+        line = labelled(label, number, 88)
+        line.layout().addWidget(swatch)
+        return line
+
+    def _seg(self, attr: str, items: list[str]) -> Segmented:
+        box = Segmented([i.capitalize() for i in items])
+        box._data = list(items)
+        box.activated.connect(lambda _=0: self._style(attr, box.currentData()))
+        self._fields[attr] = ("seg", box)
         return box
 
     def _check(self, attr: str, label: str) -> QCheckBox:
@@ -152,6 +189,13 @@ class TextPanel(QWidget):
         box.toggled.connect(lambda on: self._style(attr, on))
         self._fields[attr] = ("check", box)
         return box
+
+    def _chip(self, attr: str, group: ChipGroup, name: str) -> None:
+        clip = self.session.selected_clip
+        if clip is not None and getattr(clip.style, attr) == name:  # clicking the lit chip turns it off
+            name = "None"
+            group.set_current(None)
+        self._style(attr, name)
 
     # --- showing -----------------------------------------------------------------------------------------------------
 
@@ -166,6 +210,7 @@ class TextPanel(QWidget):
         try:
             if self.text_edit.toPlainText() != clip.text:
                 self.text_edit.setPlainText(clip.text)
+            self.header_name.setText("Text · “" + clip.text.replace("\n", " ")[:28] + "”")
             self.group_box.setVisible(bool(clip.group))
             for attr, (kind, widget) in self._fields.items():
                 value = getattr(clip.style, attr)
@@ -174,10 +219,12 @@ class TextPanel(QWidget):
                     widget.setValue(float(value))
                 elif kind == "color":
                     widget.setColor(value)
-                elif kind == "choice":
-                    widget.setCurrentText(str(value))
+                elif kind == "seg":
+                    widget.setCurrentIndex(max(0, widget.findData(value)))
                 elif kind == "check":
                     widget.setChecked(bool(value))
+                elif kind == "chips":
+                    widget.set_current(None if value == "None" else str(value))
                 elif kind == "font" and widget.currentFont().family() != value:
                     widget.setCurrentFont(QFont(value))
                 widget.blockSignals(False)
@@ -210,11 +257,10 @@ class TextPanel(QWidget):
             setattr(target.style, attr, value)
         self.session.commit(f"{clip.id}:style:{attr}")
 
-    def _apply_look(self) -> None:
+    def _apply_look(self, name: str) -> None:
         clip = self.session.selected_clip
         if clip is None or clip.type != "text":
             return
-        look = textstyles.looks(self.session.project)[self.look_box.currentText()]
         for target in self._targets():
-            textstyles.apply(target, look)
+            textstyles.apply(target, self.looks[name])
         self.session.commit()
