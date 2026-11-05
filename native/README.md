@@ -148,6 +148,11 @@ Speech recognition runs on this computer; the “Skip parts without speech” fi
    *Lock music tempo to the frame grid* changes the music clip's speed by a hair (e.g. 98.9 %), so every beat is a whole number
    of frames from the last and each one is exactly on a frame.
 
+   *Cut on* chooses what the cuts follow: **beats** (the even grid of the tempo), **kicks** and **snares** (the drums
+   themselves, also where they are off the grid), or **hits** (kicks and snares together; hi-hats are left out). Kicks are
+   found by a thump in the low frequencies, snares by a burst in the middle and high ones; they show as red and blue marks
+   on the ruler (beats are yellow). Files analyzed by an older version need *Analyze again*.
+
 Beat positions are accurate to about 1 ms on a clean drum track, but everything on a timeline lives on whole frames,
 so a cut is at most half a frame from the beat unless you lock the tempo.
 

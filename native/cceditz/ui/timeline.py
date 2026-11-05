@@ -370,13 +370,15 @@ class TimelineCanvas(QWidget):
             n += 1
 
     def _paint_beat_ticks(self, p: QPainter) -> None:
-        beats = ops.project_beats(self.project)
-        if not len(beats):
-            return
-        xs = self._offset() + beats * self.pps - self.scroll_x
-        p.setPen(QPen(QColor(theme.BEAT), 1))
-        for x in xs[(xs > 0) & (xs < self.width())]:
-            p.drawLine(QPointF(x, RULER_H - 5), QPointF(x, RULER_H - 1))
+        """Small marks along the bottom of the ruler: beats (yellow), and the kicks (red) and snares (blue) above them."""
+        for kind, color, top in (("beats", theme.BEAT, 5), ("kicks", theme.DANGER, 10), ("snares", "#4cc9ff", 15)):
+            marks = ops.project_beats(self.project, kind)
+            if not len(marks):
+                continue
+            xs = self._offset() + marks * self.pps - self.scroll_x
+            p.setPen(QPen(QColor(color), 1))
+            for x in xs[(xs > 0) & (xs < self.width())]:
+                p.drawLine(QPointF(x, RULER_H - top), QPointF(x, RULER_H - top + 4))
 
     def _paint_playhead(self, p: QPainter) -> None:
         x = self.x_of(self.playhead)

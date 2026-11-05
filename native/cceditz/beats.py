@@ -8,7 +8,10 @@
 3. The beats are found with dynamic programming (Ellis 2007): the best path through the onset curve that
    keeps close to the tempo. If the tempo is steady (electronic music), the beats are then replaced by a
    perfectly regular grid fitted through them, so every beat is exactly where it belongs.
-4. `hits` are the strongest single onsets, for cutting to kicks that are not on the beat.
+4. Drums are told apart by where their energy is: a *kick* is a thump in the lowest bands, a *snare* (or clap) is a
+   sudden burst in the middle and upper bands at once, a hi-hat is only a tick in the highest bands and is ignored.
+   `kicks` and `snares` are listed separately; `hits` are the two together, for cutting to the drums that are not on
+   the beat grid.
 
 Times are seconds from the start of the analyzed file. Beats are made sample accurate to about 6 ms, finer than
 a frame at any frame rate the editor offers.
@@ -16,7 +19,7 @@ a frame at any frame rate the editor offers.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
@@ -38,8 +41,10 @@ LATENCY = -0.006
 class BeatInfo:
     bpm: float
     beats: list[float]
-    hits: list[float]
-    regular: bool  # True if the beats are a perfectly even grid
+    hits: list[float]   # kicks and snares together
+    regular: bool       # True if the beats are a perfectly even grid
+    kicks: list[float] = field(default_factory=list)
+    snares: list[float] = field(default_factory=list)
 
 
 # --- 1. onsets -------------------------------------------------------------------------------------------------------
@@ -57,11 +62,11 @@ def _band_matrix() -> np.ndarray:
     return matrix
 
 
-def onset_curve(samples: np.ndarray) -> np.ndarray:
-    """How strongly something starts at each step of HOP samples (spectral flux, always >= 0)."""
+def band_levels(samples: np.ndarray) -> np.ndarray:
+    """(steps, BANDS): the loudness of each frequency band (a log scale) at each step of HOP samples."""
     peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
     if peak <= 0:
-        return np.zeros(1)
+        return np.zeros((1, BANDS), dtype=np.float32)
     y = np.pad(samples / peak, N_FFT // 2, mode="reflect").astype(np.float32)
     windows = np.lib.stride_tricks.sliding_window_view(y, N_FFT)[::HOP]
     window, matrix = np.hanning(N_FFT).astype(np.float32), _band_matrix()
@@ -69,10 +74,28 @@ def onset_curve(samples: np.ndarray) -> np.ndarray:
     for i in range(0, len(windows), 4096):  # in blocks, so long files do not need much memory
         magnitude = np.abs(np.fft.rfft(windows[i : i + 4096] * window, axis=1))
         bands[i : i + 4096] = np.log1p(30.0 * magnitude @ matrix)
-    flux = np.maximum(0.0, np.diff(bands, axis=0, prepend=bands[:1])).mean(axis=1)
+    return bands
+
+
+def flux_of(levels: np.ndarray) -> np.ndarray:
+    """(steps, BANDS): how much each band got louder than one step before (never negative)."""
+    return np.maximum(0.0, np.diff(levels, axis=0, prepend=levels[:1]))
+
+
+def band_flux(samples: np.ndarray) -> np.ndarray:
+    return flux_of(band_levels(samples))
+
+
+def _normalized(flux: np.ndarray) -> np.ndarray:
+    """A flux curve with its local average taken away, in units of its own spread."""
     local = np.convolve(flux, np.ones(87) / 87, mode="same")  # about half a second
     curve = np.maximum(0.0, flux - local)
     return curve / (curve.std() + 1e-9)
+
+
+def onset_curve(samples: np.ndarray) -> np.ndarray:
+    """How strongly something starts at each step of HOP samples (spectral flux over all bands, always >= 0)."""
+    return _normalized(band_flux(samples).mean(axis=1))
 
 
 # --- 2. tempo --------------------------------------------------------------------------------------------------------
@@ -156,25 +179,75 @@ def fit_grid(times: np.ndarray, duration: float) -> np.ndarray | None:
     return offset + slope * np.arange(first, last + 1)
 
 
-# --- 4. hits ---------------------------------------------------------------------------------------------------------
+# --- 4. drums --------------------------------------------------------------------------------------------------------
+
+# The 40 bands run from 40 Hz to about 10 kHz on a log scale: bands 0-9 are 40-160 Hz, 10-25 are 160-1500 Hz, 26-39 above.
+LOW, MID, HIGH = slice(0, 10), slice(10, 26), slice(26, 40)
+ONSET_LEVEL = 1.2  # how strong a start must be (in the units of the onset curve) to be looked at
+# Measured on drum loops: how much louder each group of bands gets when the drum is hit (log units, for a loud hit).
+REFERENCE = 6.5
+KICK_LOW, KICK_OVER_MID = 0.38, 0.23   # a kick: the low bands jump, and clearly more than the middle ones
+SNARE_MID, SNARE_HIGH, SNARE_OVER_LOW = 0.30, 0.27, 0.30  # a snare: middle and high bands jump together, the low ones do not lead
+SNARE_MID_OF_HIGH = 0.55  # ... the middle ones at least about half as much as the high ones (a hi-hat is mostly high)
 
 
-def find_hits(curve: np.ndarray, min_gap: float = 0.07) -> np.ndarray:
-    """Steps of the strongest onsets (local peaks well above the average)."""
-    peaks = np.flatnonzero((curve[1:-1] > curve[:-2]) & (curve[1:-1] >= curve[2:]) & (curve[1:-1] > 1.5)) + 1
+def _peaks(curve: np.ndarray, level: float, min_gap: float = 0.08) -> np.ndarray:
+    """Steps of the local peaks above `level`; of two peaks closer than `min_gap` seconds only the stronger stays."""
+    found = np.flatnonzero((curve[1:-1] > curve[:-2]) & (curve[1:-1] >= curve[2:]) & (curve[1:-1] > level)) + 1
     chosen: list[int] = []
     gap = int(min_gap * SR / HOP)
-    for p in peaks[np.argsort(-curve[peaks])]:  # strongest first; weaker ones too close to a chosen one are dropped
+    for p in found[np.argsort(-curve[found])]:
         if all(abs(p - c) >= gap for c in chosen):
             chosen.append(int(p))
     return np.array(sorted(chosen), dtype=np.int64)
+
+
+def find_drums(levels: np.ndarray, flux: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(kicks, snares) as steps. Every strong start is looked at: how much louder did the low, middle and high bands get?
+
+    * a kick is a thump: the low bands jump, much more than the middle ones;
+    * a snare (or clap) is a burst: middle and high bands jump together and the low bands do not lead;
+    * a hi-hat only ticks in the high bands, the middle ones hardly move: it is neither and is left out.
+
+    Where a kick and a snare fall on the same step they show up as a snare (they are one hit for cutting anyway).
+    """
+    curve = _normalized(flux.mean(axis=1))
+    candidates = _peaks(curve, ONSET_LEVEL, 0.05)
+    if not len(candidates):
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    n = len(levels)
+
+    def rise(p: int, bands: slice) -> float:
+        before = levels[max(0, p - 10):max(1, p - 2), bands].mean()
+        after = levels[min(n - 1, p + 1):min(n, p + 6), bands].mean()
+        return float(after - before)
+
+    rises = np.array([[rise(int(p), g) for g in (LOW, MID, HIGH)] for p in candidates])
+    # a quiet track has smaller jumps all over, but never so small that a hi-hat looks like a drum
+    unit = min(1.2, max(0.5, float(np.percentile(rises.max(axis=1), 90)) / REFERENCE))
+    low, mid, high = (rises[:, k] / unit / REFERENCE for k in range(3))
+    snare = (mid >= SNARE_MID) & (high >= SNARE_HIGH) & (mid >= SNARE_MID_OF_HIGH * high) & (low - mid < SNARE_OVER_LOW)
+    kick = (low >= KICK_LOW) & (low - mid >= KICK_OVER_MID) & ~snare
+    return candidates[kick], candidates[snare]
+
+
+def merge_hits(*lists: np.ndarray, min_gap: float = 0.04) -> np.ndarray:
+    """Several lists of times as one sorted list; two times closer than `min_gap` count as one."""
+    times = np.sort(np.concatenate([np.asarray(x, dtype=float) for x in lists])) if lists else np.empty(0)
+    out: list[float] = []
+    for t in times:
+        if not out or t - out[-1] >= min_gap:
+            out.append(float(t))
+    return np.array(out)
 
 
 # --- everything together ---------------------------------------------------------------------------------------------
 
 
 def analyze_samples(samples: np.ndarray) -> BeatInfo:
-    curve = onset_curve(samples)
+    levels = band_levels(samples)
+    flux = flux_of(levels)
+    curve = _normalized(flux.mean(axis=1))
     if len(curve) < 4 * SR // HOP:
         raise ValueError("The sound is too short to find a beat in.")
     seconds_per_step = HOP / SR
@@ -187,9 +260,16 @@ def analyze_samples(samples: np.ndarray) -> BeatInfo:
     regular = grid is not None
     beats = grid if regular else times
     beats = np.maximum(beats[(beats >= -0.02) & (beats <= duration)], 0.0)
-    hits = np.maximum(0.0, find_hits(curve) * seconds_per_step - LATENCY)
+    kick_steps, snare_steps = find_drums(levels, flux)
+    kicks = np.maximum(0.0, kick_steps * seconds_per_step - LATENCY)
+    snares = np.maximum(0.0, snare_steps * seconds_per_step - LATENCY)
+    hits = merge_hits(kicks, snares)
     bpm = 60.0 / float(np.median(np.diff(beats)))
-    return BeatInfo(round(bpm, 2), [round(float(b), 4) for b in beats], [round(float(h), 4) for h in hits], regular)
+
+    def rounded(values) -> list[float]:
+        return [round(float(v), 4) for v in values]
+
+    return BeatInfo(round(bpm, 2), rounded(beats), rounded(hits), regular, rounded(kicks), rounded(snares))
 
 
 def analyze(path: str, progress: Callable[[str], None] | None = None) -> BeatInfo:
@@ -209,6 +289,7 @@ def analyze(path: str, progress: Callable[[str], None] | None = None) -> BeatInf
 
 def apply(asset: Asset, info: BeatInfo) -> None:
     asset.bpm, asset.beats, asset.hits, asset.beat_offset = info.bpm, info.beats, info.hits, 0.0
+    asset.kicks, asset.snares = list(info.kicks), list(info.snares)
 
 
 def double_time(asset: Asset) -> None:

@@ -119,7 +119,9 @@ class Asset:
     # Beat analysis (see beats.py). Times are in seconds of the file.
     bpm: float = 0.0
     beats: list[float] = field(default_factory=list)
-    hits: list[float] = field(default_factory=list)  # strong sound onsets (kicks, cowbells, ...)
+    hits: list[float] = field(default_factory=list)  # kicks and snares together
+    kicks: list[float] = field(default_factory=list)   # thumps in the low bands
+    snares: list[float] = field(default_factory=list)  # bursts in the middle and high bands (snares, claps)
     beat_offset: float = 0.0  # manual shift of all beats and hits
     # Cut-outs (see cutout.py): `origin` is the asset this picture was cut out of, `matte` the settings that were used.
     origin: str = ""

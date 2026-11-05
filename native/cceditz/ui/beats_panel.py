@@ -86,7 +86,7 @@ class BeatsPanel(QWidget):
         actions_box.setLayout(actions)
         actions.setContentsMargins(0, 0, 0, 0)
         music.body.addWidget(actions_box)
-        self.stat_bpm, self.stat_beats, self.stat_hits = Stat("BPM", theme.BEAT), Stat("beats"), Stat("strong hits")
+        self.stat_bpm, self.stat_beats, self.stat_hits = Stat("BPM", theme.BEAT), Stat("beats"), Stat("kicks / snares")
         stats = QHBoxLayout()
         stats.setSpacing(8)
         for stat in (self.stat_bpm, self.stat_beats, self.stat_hits):
@@ -122,7 +122,11 @@ class BeatsPanel(QWidget):
         cut = Section("2 · Cut to the beat", label_width=96)
         self.kind = Segmented()
         self.kind.addItem("beats", "beats")
-        self.kind.addItem("hits (kicks, snares…)", "hits")
+        self.kind.addItem("kicks", "kicks")
+        self.kind.addItem("snares", "snares")
+        self.kind.addItem("hits", "hits")  # kicks and snares together
+        self.kind.setToolTip("beats: the even grid of the tempo.  kicks / snares: the drums themselves, also off the grid.  "
+                             "hits: kicks and snares together (hi-hats are left out).")
         cut.row("Cut on", self.kind)
         self.every = EverySeg()
         cut.row("Every", self.every)
@@ -266,12 +270,16 @@ class BeatsPanel(QWidget):
                 shift = f", shifted {asset.beat_offset * 1000:+.0f} ms" if abs(asset.beat_offset) > 1e-6 else ""
                 active = " · the timeline follows this song" if self.session.project.beat_asset == asset.id else \
                     " · not used by the timeline (choose it in the list to use it)"
-                self.status.setText(f"{asset.bpm:g} BPM · {len(asset.beats)} beats · {len(asset.hits)} hits{shift}{active}")
+                old = " · analyzed by an older version: press “Analyze again” to tell kicks and snares apart" \
+                    if asset.hits and not asset.kicks and not asset.snares else ""
+                self.status.setText(f"{asset.bpm:g} BPM · {len(asset.beats)} beats · {len(asset.kicks)} kicks · "
+                                    f"{len(asset.snares)} snares{shift}{active}{old}")
             else:
                 self.status.setText("Not analyzed yet.")
         self.stat_bpm.set(f"{asset.bpm:g}" if analyzed else "–")
         self.stat_beats.set(str(len(asset.beats)) if analyzed else "–")
-        self.stat_hits.set(str(len(asset.hits)) if analyzed else "–")
+        self.stat_hits.set((f"{len(asset.kicks)} / {len(asset.snares)}" if asset.kicks or asset.snares else str(len(asset.hits)))
+                           if analyzed else "–")
         self.strip.set_beats(len(asset.beats) if analyzed else 0)
         project = self.session.project
         music_on_timeline = len(ops.project_beats(project)) > 0
