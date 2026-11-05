@@ -20,22 +20,44 @@ class Session(QObject):
         self.project = project
         self.history = History(project)
         self.player = Player(project)
-        self._selected_id: str | None = None
+        self._selected_ids: list[str] = []  # the last one is the main clip: the one whose values the panels show
 
     # --- selection ----------------------------------------------------------------------------
 
     @property
     def selected_id(self) -> str | None:
-        return self._selected_id
+        """The main selected clip (the one clicked last)."""
+        return self._selected_ids[-1] if self._selected_ids else None
+
+    @property
+    def selected_ids(self) -> list[str]:
+        return list(self._selected_ids)
 
     @property
     def selected_clip(self) -> Clip | None:
-        return self.project.find_clip(self._selected_id)
+        return self.project.find_clip(self.selected_id)
+
+    @property
+    def selected_clips(self) -> list[Clip]:
+        found = (self.project.find_clip(i) for i in self._selected_ids)
+        return [c for c in found if c is not None]
 
     def select(self, clip_id: str | None) -> None:
-        if clip_id != self._selected_id:
-            self._selected_id = clip_id
+        self.select_many([clip_id] if clip_id else [])
+
+    def select_many(self, clip_ids: list[str]) -> None:
+        """Selects exactly these clips; the last one becomes the main clip."""
+        ids = list(dict.fromkeys(clip_ids))
+        if ids != self._selected_ids:
+            self._selected_ids = ids
             self.selection_changed.emit()
+
+    def toggle(self, clip_id: str) -> None:
+        """Adds a clip to the selection, or takes it out when it is already in."""
+        if clip_id in self._selected_ids:
+            self.select_many([i for i in self._selected_ids if i != clip_id])
+        else:
+            self.select_many([*self._selected_ids, clip_id])
 
     # --- editing ------------------------------------------------------------------------------
 
@@ -61,8 +83,9 @@ class Session(QObject):
         if state is None:
             return
         self.project.copy_state_from(state)
-        if self._selected_id and self.selected_clip is None:
-            self._selected_id = None
+        alive = [i for i in self._selected_ids if self.project.find_clip(i) is not None]
+        if alive != self._selected_ids:
+            self._selected_ids = alive
             self.selection_changed.emit()
         storage.save_project(self.project)
         self.player.invalidate()

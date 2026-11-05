@@ -240,6 +240,9 @@ class TextPanel(QWidget):
         clip = self.session.selected_clip
         if clip is None:
             return []
+        chosen = [c for c in self.session.selected_clips if c.type == "text"]
+        if len(chosen) > 1:
+            return chosen
         if clip.group and self.group_box.isChecked():
             return [c for c in self.session.project.clips() if c.group == clip.group and c.type == "text"]
         return [clip]

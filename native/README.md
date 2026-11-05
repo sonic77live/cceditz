@@ -41,6 +41,10 @@ by path (nothing is copied), so keep the files where they are.
 * **Timeline**: drag clips (also between lanes), drag the edges to trim, `S` splits at the playhead, `Del` deletes,
   `←` `→` step one frame, mouse wheel scrolls, `Ctrl` + wheel zooms, `+ Solid` adds a color layer.
   Clips snap to the playhead and to each other and can never overlap.
+* **Several clips at once**: `Ctrl`- or `Shift`-click adds a clip to the selection (or takes it out), drag a rectangle over empty
+  space to select everything it touches, `Ctrl+A` selects all. Drag any selected clip to move them all together (same time,
+  same number of lanes, never onto clips that stay). The Clip, FX and Text tabs then change what the clips have in common
+  (for example Scale, Opacity, Blend, Volume), `S` splits and `Del` deletes all of them.
 * **Clip tab**: click the circle next to a property to animate it; keyframes appear under the lanes. Drag them, `Shift`
   selects several, `F9` toggles easy ease, `J` / `K` jump between keyframes.
 * **Layers**: `+ Solid`, `+ Text` and `+ Adjust` (an adjustment layer applies its effects to everything below it).

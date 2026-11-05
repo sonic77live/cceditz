@@ -56,22 +56,30 @@ def project_beats(project: Project, kind: str = "beats") -> np.ndarray:
 # --- Snapping: to 0, the playhead, the edges of other clips and the beats ------------------------------------
 
 
-def snap_points(project: Project, playhead: float, ignore_id: str | None = None) -> list[float]:
+def _ignored(ignore) -> set[str]:
+    if not ignore:
+        return set()
+    return {ignore} if isinstance(ignore, str) else set(ignore)
+
+
+def snap_points(project: Project, playhead: float, ignore_id=None) -> list[float]:
+    """Where things snap to. `ignore_id` is a clip id or several (the clips being moved)."""
     points = [0.0, playhead]
+    skip = _ignored(ignore_id)
     for clip in project.clips():
-        if clip.id != ignore_id:
+        if clip.id not in skip:
             points += [clip.start, clip.end]
     if project.snap_beats:
         points += project_beats(project).tolist()
     return points
 
 
-def nearest(project: Project, sec: float, playhead: float, tolerance: float, ignore_id: str | None = None) -> float | None:
+def nearest(project: Project, sec: float, playhead: float, tolerance: float, ignore_id=None) -> float | None:
     best = min(snap_points(project, playhead, ignore_id), key=lambda p: abs(p - sec))
     return best if abs(best - sec) <= tolerance else None
 
 
-def snap_clip(project: Project, start: float, duration: float, playhead: float, tolerance: float, ignore_id: str | None = None) -> float:
+def snap_clip(project: Project, start: float, duration: float, playhead: float, tolerance: float, ignore_id=None) -> float:
     """Snaps the start or the end of a clip, whichever is closer to a snap point."""
     a = nearest(project, start, playhead, tolerance, ignore_id)
     if a is not None:
@@ -80,7 +88,7 @@ def snap_clip(project: Project, start: float, duration: float, playhead: float, 
     return b - duration if b is not None else start
 
 
-def touching(project: Project, start: float, duration: float, playhead: float, ignore_id: str | None = None) -> float | None:
+def touching(project: Project, start: float, duration: float, playhead: float, ignore_id=None) -> float | None:
     """The snap point a clip at `start` is touching, if any (for the guide line)."""
     for p in snap_points(project, playhead, ignore_id):
         if abs(p - start) < EPS or abs(p - (start + duration)) < EPS:
@@ -109,6 +117,23 @@ def fit(project: Project, lane: int, start: float, duration: float, ignore_id: s
         if best is None or abs(s - start) < abs(best - start):
             best = s
     return best
+
+
+def group_fits(project: Project, placements: list[tuple[Clip, int, float]]) -> bool:
+    """Can all these clips go to (lane, start) at once? They may only overlap each other's old places, never the
+    clips that stay."""
+    moving = {c.id for c, _, _ in placements}
+    spans: dict[int, list[tuple[float, float]]] = {}
+    for clip, lane, start in placements:
+        if not 0 <= lane < len(project.tracks) or start < -EPS:
+            return False
+        spans.setdefault(lane, []).append((start, start + clip.duration))
+    for lane, taken in spans.items():
+        staying = [(c.start, c.end) for c in project.tracks[lane].clips if c.id not in moving]
+        for a0, a1 in taken:
+            if any(a0 < b1 - EPS and b0 < a1 - EPS for b0, b1 in staying):
+                return False
+    return True
 
 
 def neighbours(project: Project, clip: Clip) -> tuple[float, float]:
@@ -191,11 +216,12 @@ def split_clip(project: Project, clip: Clip, at: float) -> Clip | None:
     return right
 
 
-def split(project: Project, playhead: float, selected_id: str | None) -> bool:
-    """Cuts the selected clip at the playhead (or every clip under the playhead if none is selected)."""
+def split(project: Project, playhead: float, selected_id=None) -> bool:
+    """Cuts the selected clip(s) at the playhead (or every clip under the playhead if none is selected)."""
     changed = False
-    for clip in project.clips():
-        if selected_id and clip.id != selected_id:
+    only = _ignored(selected_id)
+    for clip in list(project.clips()):
+        if only and clip.id not in only:
             continue
         changed |= split_clip(project, clip, playhead) is not None
     return changed

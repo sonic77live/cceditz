@@ -205,9 +205,35 @@ class EffectControls(QWidget):
 
     # --- showing the selected clip ---------------------------------------------------------------------
 
-    def _local(self) -> float:
-        clip = self.session.selected_clip
+    def _local(self, clip=None) -> float:
+        clip = clip or self.session.selected_clip
         return min(max(self.session.player.time - clip.start, 0.0), clip.duration) if clip else 0.0
+
+    def _kinds(self, clip) -> tuple[bool, bool, bool]:
+        """(runs in time, has a picture, has sound) for a clip."""
+        asset = self.session.project.asset(clip.asset_id) if clip.type == "media" else None
+        timed = asset is not None and asset.kind in ("video", "audio")
+        visual = clip.type != "adjust" and not (asset is not None and asset.kind == "audio")
+        sounds = asset is not None and (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio))
+        return timed, visual, sounds
+
+    def _can(self, attr: str, clip) -> bool:
+        """Does this clip have that property? (Several selected clips share only what they all have.)"""
+        timed, visual, sounds = self._kinds(clip)
+        if attr in ("blend",):
+            return visual
+        if attr == "fit":
+            return visual and clip.type == "media"
+        if attr == "color":
+            return clip.type == "solid"
+        if attr in ("volume", "fade_in", "fade_out"):
+            return sounds
+        if attr == "speed":
+            return timed
+        return True
+
+    def _targets(self, attr: str = "") -> list:
+        return [c for c in self.session.selected_clips if self._can(attr, c)]
 
     def refresh(self, *_args) -> None:
         clip = self.session.selected_clip
@@ -219,25 +245,30 @@ class EffectControls(QWidget):
             set_dot(self, None)
             return
         project = self.session.project
+        clips = self.session.selected_clips
         asset = project.asset(clip.asset_id) if clip.type == "media" else None
-        timed = asset is not None and asset.kind in ("video", "audio")
-        visual = clip.type != "adjust" and not (asset is not None and asset.kind == "audio")
-        sounds = asset is not None and (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio))
+        kinds = [self._kinds(c) for c in clips]
+        timed, visual, sounds = (all(k[i] for k in kinds) for i in range(3))  # several clips: only what they all have
         names = {"text": "Text", "solid": "Solid", "adjust": "Adjustment layer"}
-        self.header_name.setText(names.get(clip.type) or (asset.name[:30] if asset else "Clip"))
-        self.header_extra.setText(f"{clip.start:.1f}s \u2192 {clip.end:.1f}s")
-        set_dot(self, theme.CLIP_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else "video")))
+        if len(clips) > 1:
+            self.header_name.setText(f"{len(clips)} clips selected")
+            self.header_extra.setText("common properties")
+            set_dot(self, theme.ACCENT)
+        else:
+            self.header_name.setText(names.get(clip.type) or (asset.name[:30] if asset else "Clip"))
+            self.header_extra.setText(f"{clip.start:.1f}s \u2192 {clip.end:.1f}s")
+            set_dot(self, theme.CLIP_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else "video")))
 
         self._loading = True
         self.speed_section.setVisible(timed)
         self.transform_3d.setVisible(visual)
         self.layer_section.setVisible(visual)
-        self.fit_row.setVisible(clip.type == "media")
-        self.layer_note.setVisible(clip.type == "media")
-        self.color_row.setVisible(clip.type == "solid")
+        self.fit_row.setVisible(all(c.type == "media" for c in clips))
+        self.layer_note.setVisible(all(c.type == "media" for c in clips))
+        self.color_row.setVisible(all(c.type == "solid" for c in clips))
         self.audio_section.setVisible(sounds)
         self.ramp_host.setVisible(timed)
-        self.preset_section.setVisible(clip.type != "adjust")
+        self.preset_section.setVisible(all(c.type != "adjust" for c in clips))
         self.blend_box.setCurrentIndex(self.blend_box.findData(clip.blend))
         self.fit_box.setCurrentIndex(self.fit_box.findData(clip.fit))
         self.color_button.setColor(clip.color)
@@ -271,9 +302,10 @@ class EffectControls(QWidget):
         clip = self.session.selected_clip
         if clip is None:
             return
-        change(getattr(clip.transform, name), self._local())
-        if name == "speed":
-            ops.clamp_to_source(self.session.project, clip)  # a faster clip must not run past the end of its file
+        for target in self._targets(name):
+            change(getattr(target.transform, name), self._local(target))
+            if name == "speed":
+                ops.clamp_to_source(self.session.project, target)  # a faster clip must not run past the end of its file
         self.session.commit(f"{clip.id}:{name}" if merge else None)
 
     def jump(self, name: str, direction: int) -> None:
@@ -286,22 +318,28 @@ class EffectControls(QWidget):
 
     def _set_attr(self, attr: str, value, merge: str | None = None) -> None:
         clip = self.session.selected_clip
-        if clip is None or self._loading or getattr(clip, attr) == value:
+        if clip is None or self._loading:
             return
-        setattr(clip, attr, value)
-        self.session.commit(f"{clip.id}:{merge}" if merge else None)
+        changed = False
+        for target in self._targets(attr):
+            if getattr(target, attr) != value:
+                setattr(target, attr, value)
+                changed = True
+        if changed:
+            self.session.commit(f"{clip.id}:{merge}" if merge else None)
 
     # presets -------------------------------------------------------------------------------------------------
 
     def _apply_to(self, change) -> None:
-        clip = self.session.selected_clip
-        if clip is None:
+        clips = self.session.selected_clips
+        if not clips:
             return
-        try:
-            change(clip)
-        except ValueError as error:
-            QMessageBox.information(self, "Animation", str(error))
-            return
+        for clip in clips:
+            try:
+                change(clip)
+            except ValueError as error:
+                QMessageBox.information(self, "Animation", str(error))
+                return
         self.session.commit()
 
     def _apply_intro(self) -> None:
@@ -313,12 +351,13 @@ class EffectControls(QWidget):
         self._apply_to(lambda c: fx.apply_beat_effect(project, c, name, fx.beats_in_clip(project, c), strength))
 
     def _speed_chip(self, name: str) -> None:
-        clip = self.session.selected_clip
-        if clip is None:
+        clips = self.session.selected_clips
+        if not clips:
             return
         if name == "Ease":
-            for key in clip.transform.speed.keys:
-                key.ease = "ease"
+            for clip in clips:
+                for key in clip.transform.speed.keys:
+                    key.ease = "ease"
             self.session.commit()
         else:
             self.ramp_combo.setCurrentText(SPEED_CHIPS[name])
@@ -326,9 +365,8 @@ class EffectControls(QWidget):
         self.speed_chips.set_current(None)
 
     def _apply_ramp(self) -> None:
-        clip, project = self.session.selected_clip, self.session.project
-        if clip is None:
+        project = self.session.project
+        if self.session.selected_clip is None:
             return
-        at = self.session.player.time - clip.start
         name = self.ramp_combo.currentText()
-        self._apply_to(lambda c: fx.apply_speed_ramp(project, c, name, at))
+        self._apply_to(lambda c: fx.apply_speed_ramp(project, c, name, self.session.player.time - c.start))

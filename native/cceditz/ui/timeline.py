@@ -36,8 +36,14 @@ BEAT_COLOR = QColor(252, 211, 77, 46)
 
 @dataclass
 class _Drag:
-    kind: str  # scrub | move | trim_start | trim_end | key
+    kind: str  # scrub | move | trim_start | trim_end | key | band
     clip: Clip | None = None
+    y0: float = 0.0
+    lane0: int = 0
+    group: list = field(default_factory=list)  # clips moving together: (clip, start, lane)
+    base: list = field(default_factory=list)   # ids that stay selected while a selection rectangle is drawn
+    moved: bool = False
+    pressed: str = ""
     x0: float = 0.0
     start: float = 0.0
     duration: float = 0.0
@@ -57,6 +63,7 @@ class TimelineCanvas(QWidget):
         self.session = session
         self.pps = 80.0           # pixels per second
         self.show_keys = True     # the keyframe rows under the lanes
+        self.band: QRectF | None = None  # the selection rectangle while it is drawn
         self.scroll_x = 0.0
         self.ghost: tuple[int, float, float] | None = None  # (lane, start, duration) while dragging media over
         self.snap_line: float | None = None
@@ -168,13 +175,17 @@ class TimelineCanvas(QWidget):
 
         self._paint_beats(p)
         fm = QFontMetrics(p.font())
-        selected = self.session.selected_id
+        selected = set(self.session.selected_ids)
         for lane, track in enumerate(self.project.tracks):
             for clip in track.clips:
-                self._paint_clip(p, fm, clip, lane, clip.id == selected)
+                self._paint_clip(p, fm, clip, lane, clip.id in selected)
 
         self._paint_keys(p)
         self._paint_gutter(p)
+        if self.band is not None:
+            p.setPen(QPen(QColor(theme.ACCENT_HOVER), 1, Qt.PenStyle.DashLine))
+            p.setBrush(QColor(124, 108, 255, 46))
+            p.drawRect(self.band)
 
         if self.ghost:
             lane, start, duration = self.ghost
@@ -414,15 +425,27 @@ class TimelineCanvas(QWidget):
             self._start_key_drag(key, x, bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier))
             return
 
+        additive = bool(e.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
         hit = self._clip_at(x, y)
-        if hit is None:
-            if y < self.lane_top(len(self.project.tracks)):
+        if hit is None:  # empty space: draw a selection rectangle
+            base = self.session.selected_ids if additive else []
+            if not additive and y < self.lane_top(len(self.project.tracks)):
                 self.session.select(None)
+            self._drag = _Drag("band", x0=x, y0=y, base=base)
             return
         clip, part = hit
-        self.session.select(clip.id)
-        self._drag = _Drag(part, clip, x0=x, start=clip.start, duration=clip.duration,
-                           source_in=clip.source_in, prev_start=clip.start, speed0=copy.deepcopy(clip.transform.speed))
+        if additive:  # Ctrl or Shift: add the clip to the selection or take it out
+            self.session.toggle(clip.id)
+            return
+        ids = self.session.selected_ids
+        if part == "move" and clip.id in ids and len(ids) > 1:
+            self.session.select_many([*[i for i in ids if i != clip.id], clip.id])  # drag them all, this one leads
+        else:
+            self.session.select(clip.id)
+        group = [(c, c.start, self.project.lane_of(c.id)) for c in self.session.selected_clips] if part == "move" else []
+        self._drag = _Drag(part, clip, x0=x, y0=y, start=clip.start, duration=clip.duration,
+                           source_in=clip.source_in, prev_start=clip.start, speed0=copy.deepcopy(clip.transform.speed),
+                           lane0=self.project.lane_of(clip.id), group=group, pressed=clip.id)
 
     def mouseMoveEvent(self, e) -> None:
         x, y = e.position().x(), e.position().y()
@@ -435,8 +458,15 @@ class TimelineCanvas(QWidget):
         if drag.kind == "scrub":
             self.session.player.seek(self._frame(self.time_at(x)))
             return
+        if drag.kind == "band":
+            self._band(drag, x, y)
+            return
+        if abs(x - drag.x0) > 3 or abs(y - drag.y0) > 3:
+            drag.moved = True
         dx = (x - drag.x0) / self.pps
-        if drag.kind == "move":
+        if drag.kind == "move" and len(drag.group) > 1:
+            self._move_group(drag, dx, y)
+        elif drag.kind == "move":
             self._move(drag, dx, y)
         elif drag.kind == "trim_end":
             self._trim_end(drag, dx)
@@ -449,7 +479,12 @@ class TimelineCanvas(QWidget):
     def mouseReleaseEvent(self, e) -> None:
         drag, self._drag = self._drag, None
         self.snap_line = None
-        if drag is not None and drag.kind != "scrub":
+        self.band = None
+        if drag is not None and drag.kind == "move" and len(drag.group) > 1 and not drag.moved:
+            self.session.select(drag.pressed)  # a click on one of several selected clips selects just that one
+        elif drag is not None and drag.kind not in ("scrub", "band"):
+            self.session.commit()
+        elif drag is not None and drag.kind == "move" and drag.moved:
             self.session.commit()
         self.update()
 
@@ -469,6 +504,38 @@ class TimelineCanvas(QWidget):
         clip.start = start
         self.snap_line = ops.touching(project, start, clip.duration, self.playhead, clip.id)
         ops.move_to_lane(project, clip, to)
+
+    def _move_group(self, d: _Drag, dx: float, y: float) -> None:
+        """Moves all selected clips by the same time and the same number of lanes."""
+        project = self.project
+        ids = {c.id for c, _, _ in d.group}
+        low = min(s for _, s, _ in d.group)
+        high = max(s + c.duration for c, s, _ in d.group)
+        snapped = ops.snap_clip(project, low + dx, high - low, self.playhead, self._tolerance(), ids)
+        shift = max(-low, self._frame(snapped - low))
+        lanes = self.lane_at(y) - d.lane0
+        for lane_shift in (lanes, 0):
+            placements = [(c, lane + lane_shift, s + shift) for c, s, lane in d.group]
+            if ops.group_fits(project, placements):
+                for clip, lane, start in placements:
+                    clip.start = start
+                    ops.move_to_lane(project, clip, lane)
+                self.snap_line = ops.touching(project, low + shift, high - low, self.playhead, ids)
+                return
+
+    def _band(self, d: _Drag, x: float, y: float) -> None:
+        """The selection rectangle: selects the clips it touches (plus the ones kept with Ctrl or Shift)."""
+        self.band = QRectF(min(x, d.x0), min(y, d.y0), abs(x - d.x0), abs(y - d.y0)).intersected(QRectF(self.rect()))
+        hits = []
+        for lane, track in enumerate(self.project.tracks):
+            top = self.lane_top(lane)
+            if top + LANE_H < self.band.top() or top > self.band.bottom():
+                continue
+            for clip in track.clips:
+                if self.x_of(clip.end) >= self.band.left() and self.x_of(clip.start) <= self.band.right():
+                    hits.append(clip.id)
+        self.session.select_many([*d.base, *[h for h in hits if h not in d.base]])
+        self.update()
 
     def _trim_end(self, d: _Drag, dx: float) -> None:
         project, clip = self.project, d.clip
@@ -529,7 +596,7 @@ class TimelineCanvas(QWidget):
     # --- commands (also used by the toolbar) -------------------------------------------------------------------------------
 
     def split(self) -> None:
-        if ops.split(self.project, self.playhead, self.session.selected_id):
+        if ops.split(self.project, self.playhead, self.session.selected_ids):
             self.session.commit()
 
     def add_solid(self) -> None:
@@ -559,7 +626,8 @@ class TimelineCanvas(QWidget):
             self.selected_keys.clear()
             self.keys_selected.emit(0)
         else:
-            ops.remove_clip(self.project, clip.id)
+            for doomed in self.session.selected_ids:
+                ops.remove_clip(self.project, doomed)
             self.session.select(None)
         self.session.commit()
 
@@ -589,6 +657,9 @@ class TimelineCanvas(QWidget):
 
     def keyPressEvent(self, e: QKeyEvent) -> None:
         key = e.key()
+        if key == Qt.Key.Key_A and e.modifiers() == Qt.KeyboardModifier.ControlModifier:  # select every clip
+            self.session.select_many([c.id for c in self.project.clips()])
+            return
         if e.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
             return super().keyPressEvent(e)
         step = 1 / self.project.fps

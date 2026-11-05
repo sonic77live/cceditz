@@ -221,7 +221,8 @@ class FXPanel(QWidget):
             return
         kinds = {"adjust": "Adjustment layer", "text": "Text", "solid": "Solid"}
         asset = self.session.project.asset(clip.asset_id) if clip.type == "media" else None
-        self.header_name.setText(kinds.get(clip.type) or (asset.name[:28] if asset else "Clip"))
+        many = len(self._clips())
+        self.header_name.setText(f"{many} clips selected" if many > 1 else kinds.get(clip.type) or (asset.name[:28] if asset else "Clip"))
         self.header_extra.setText("affects everything below")
         self.header_extra.setVisible(clip.type == "adjust")
         set_dot(self, theme.CLIP_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else "video")))
@@ -345,20 +346,26 @@ class FXPanel(QWidget):
             effect.enabled = item.checkState() == Qt.CheckState.Checked
             self._commit()
 
+    def _clips(self) -> list[Clip]:
+        return self.session.selected_clips
+
     def _add(self, type_: str) -> None:
         clip = self._clip()
         if clip is None:
             return
-        effect = fx.new_effect(type_)
-        clip.effects.append(effect)
-        self._selected_effect = effect.id
+        for target in self._clips():
+            effect = fx.new_effect(type_)
+            target.effects.append(effect)
+            if target is clip:
+                self._selected_effect = effect.id
         self._commit()
 
     def _look(self, name: str) -> None:
         clip = self._clip()
         if clip is None:
             return
-        fxlooks.apply_look(clip, name)
+        for target in self._clips():
+            fxlooks.apply_look(target, name)
         self._selected_effect = clip.effects[0].id if clip.effects else None
         self._commit()
 
@@ -371,21 +378,21 @@ class FXPanel(QWidget):
         self.transition_chips.set_current(name)
 
     def _transition(self, name: str, where: str) -> None:
-        clip = self._clip()
-        if clip is not None:
-            fxlooks.apply_transition(clip, name, where)
+        if self._clip() is not None:
+            for target in self._clips():
+                fxlooks.apply_transition(target, name, where)
             self._commit()
 
     def _clear_transitions(self) -> None:
-        clip = self._clip()
-        if clip is not None:
-            fxlooks.clear_transitions(clip)
+        if self._clip() is not None:
+            for target in self._clips():
+                fxlooks.clear_transitions(target)
             self._commit()
 
     def _clear(self) -> None:
-        clip = self._clip()
-        if clip is not None and clip.effects:
-            clip.effects = []
+        if self._clip() is not None and any(c.effects for c in self._clips()):
+            for target in self._clips():
+                target.effects = []
             self._commit()
 
     def _remove(self) -> None:
