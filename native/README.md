@@ -45,6 +45,15 @@ by path (nothing is copied), so keep the files where they are.
   without limit (`Shift` ten times faster, `Ctrl` ten times finer; the pointer stays put, so it never hits the screen edge).
   Click without dragging to type: `Enter` keeps, `Esc` cancels, and `+50`, `*2`, `/2` or `960/2+10` work on the value that is
   there. `Up` / `Down` nudge while typing (`Shift` 10, `Ctrl` 0.1), `Ctrl` + wheel steps. A whole drag is one undo step.
+* **Still frames**: *Still ▾* in the timeline bar makes a picture of the video at the playhead (a PNG at the video's full size, added to
+  your media). *Still frame on top* puts it on the lane above for 2 s; *Freeze the rest of the clip* cuts the video at the
+  playhead and fills the rest of the clip with the still. Stills are ordinary pictures: move, trim, animate, add effects.
+* **Background removal**: select a picture (a still, or any imported image) and use *Cutout* in the Clip tab. *AI* finds the
+  subject with a small segmentation model (*Fast* 5 MB, *Balanced* 43 MB, *Best* 176 MB; downloaded once into
+  `%APPDATA%\CCEditz\models` and run on this computer); *Color key* removes a plain background (empty key color = the color
+  around the picture's edge). *Cut-off*, *Softness*, *Edge* (grow / shrink) and *Feather* can be changed afterwards and the
+  cut-out follows. *Restore original* brings the uncut picture back. For a clean transition: freeze a frame, remove its
+  background, and let the cut-out stay on top while the video moves on underneath (animate its Scale / Opacity).
 * **Several clips at once**: `Ctrl`- or `Shift`-click adds a clip to the selection (or takes it out), drag a rectangle over empty
   space to select everything it touches, `Ctrl+A` selects all. Drag any selected clip to move them all together (same time,
   same number of lanes, never onto clips that stay). The Clip, FX and Text tabs then change what the clips have in common

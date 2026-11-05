@@ -121,6 +121,9 @@ class Asset:
     beats: list[float] = field(default_factory=list)
     hits: list[float] = field(default_factory=list)  # strong sound onsets (kicks, cowbells, ...)
     beat_offset: float = 0.0  # manual shift of all beats and hits
+    # Cut-outs (see cutout.py): `origin` is the asset this picture was cut out of, `matte` the settings that were used.
+    origin: str = ""
+    matte: dict = field(default_factory=dict)
 
 
 @dataclass

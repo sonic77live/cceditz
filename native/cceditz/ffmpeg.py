@@ -154,6 +154,14 @@ def grab_frame(path: str, time_sec: float, width: int, height: int) -> bytes | N
     return result.stdout if len(result.stdout) == expected else None
 
 
+def grab_png(path: str, time_sec: float, out_path: str) -> None:
+    """The picture of a video at `time_sec`, at its full size, saved as a PNG file."""
+    subprocess.run(
+        [find_tool("ffmpeg"), "-v", "error", "-y", "-ss", f"{max(0.0, time_sec):.6f}", "-i", path, "-an", "-frames:v", "1", out_path],
+        capture_output=True, creationflags=_FLAGS, timeout=120,
+    )
+
+
 def decode_audio(path: str, start: float, length: float | None = None) -> np.ndarray:
     """A piece of a file's sound as an (n, 2) int16 array at 44.1 kHz (everything at once, not streamed)."""
     command = [find_tool("ffmpeg"), "-v", "error", "-ss", f"{max(0.0, start):.6f}", "-i", path]

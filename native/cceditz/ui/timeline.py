@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFontMetrics, QKeyEvent, QLinearGradient, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton, QSlider, QToolButton,
+                               QVBoxLayout, QWidget)
 
 from .. import animation as an
 from .. import edit_ops as ops
@@ -19,6 +20,7 @@ from ..frames import snap_to_frame, timecode
 from ..model import Clip
 from ..session import Session
 from . import theme
+from .. import stills
 
 ASSET_MIME = "application/x-cceditz-asset"
 
@@ -601,6 +603,31 @@ class TimelineCanvas(QWidget):
         if ops.split(self.project, self.playhead, self.session.selected_ids):
             self.session.commit()
 
+    def _video_under_playhead(self):
+        """The clip a still is made from: the selected video clip, or else the top video clip at the playhead."""
+        project = self.project
+        chosen = self.session.selected_clip
+        if stills.can_freeze(project, chosen) and chosen.start <= self.playhead <= chosen.end:
+            return chosen
+        for clip in reversed(project.layers_bottom_up()):
+            if stills.can_freeze(project, clip) and clip.start <= self.playhead < clip.end:
+                return clip
+        return None
+
+    def add_still(self, freeze_rest: bool = False) -> None:
+        """A still frame of the video at the playhead: on top of the edit, or (freeze_rest) in place of the rest of the clip."""
+        clip = self._video_under_playhead()
+        if clip is None:
+            QMessageBox.information(self, "Still frame", "Put the playhead on a video clip (or select one) to make a still frame of it.")
+            return
+        try:
+            new = stills.freeze_rest(self.project, clip, self.playhead) if freeze_rest else stills.still_on_top(self.project, clip, self.playhead)
+        except (ValueError, OSError, RuntimeError) as error:
+            QMessageBox.information(self, "Still frame", str(error))
+            return
+        self.session.select(new.id)
+        self.session.commit()
+
     def add_solid(self) -> None:
         clip = ops.add_solid(self.project, self.playhead)
         if clip:
@@ -772,6 +799,17 @@ class TimelinePanel(QWidget):
         bar.addWidget(button("+ Solid", self.canvas.add_solid, "Add a solid color at the playhead"))
         bar.addWidget(button("+ Text", self.canvas.add_text, "Add a text clip at the playhead"))
         bar.addWidget(button("+ Adjust", self.canvas.add_adjustment, "Add an adjustment layer: its effects apply to everything below it"))
+        still = QToolButton()
+        still.setText("Still  ▾")
+        still.setObjectName("menuButton")
+        still.setToolTip("A still frame of the video at the playhead")
+        still.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        still.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        still_menu = QMenu(still)
+        still_menu.addAction("Still frame on top (2 s)").triggered.connect(lambda: self.canvas.add_still(False))
+        still_menu.addAction("Freeze the rest of the clip").triggered.connect(lambda: self.canvas.add_still(True))
+        still.setMenu(still_menu)
+        bar.addWidget(still)
         bar.addSpacing(4)
         bar.addWidget(divider())
         bar.addSpacing(4)

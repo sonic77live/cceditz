@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QMessageBox, QSlider, QToolButton, QVBoxLayout, QWidget
 
 from .controls import ChipGroup, Segmented
+from .cutout_panel import CutoutSection
 from .scrub import ScrubField
 
 from .. import animation as an
@@ -144,6 +145,9 @@ class EffectControls(QWidget):
         self.layer_section.body.addWidget(self.layer_note)
         column.addWidget(self.layer_section)
 
+        self.cutout = CutoutSection(session)
+        column.addWidget(self.cutout)
+
         self.transform_3d = Section("3D tilt & turn", expanded=False)
         for name in ("rot_x", "rot_y"):
             self.transform_3d.body.addWidget(self.rows[name])
@@ -271,6 +275,9 @@ class EffectControls(QWidget):
         self.layer_note.setVisible(all(c.type == "media" for c in clips))
         self.color_row.setVisible(all(c.type == "solid" for c in clips))
         self.audio_section.setVisible(sounds)
+        self.cutout.setVisible(self.cutout.applies())
+        if self.cutout.isVisibleTo(self):
+            self.cutout.refresh()
         self.ramp_host.setVisible(timed)
         self.preset_section.setVisible(all(c.type != "adjust" for c in clips))
         self.blend_box.setCurrentIndex(self.blend_box.findData(clip.blend))
