@@ -215,10 +215,12 @@ def scroll_area(inner: QWidget) -> QScrollArea:
 def panel_layout(widget: QWidget, title: str, subtitle: str = "") -> QVBoxLayout:
     """The standard frame of a side panel: margins and a heading."""
     layout = QVBoxLayout(widget)
-    layout.setContentsMargins(14, 12, 6, 12)
-    layout.setSpacing(10)
+    layout.setContentsMargins(18, 10, 8, 12)
+    layout.setSpacing(8)
     top = QHBoxLayout()
-    top.addWidget(heading(title))
+    name = QLabel(title)
+    name.setStyleSheet("font-weight: 600; font-size: 13px;")
+    top.addWidget(name)
     top.addStretch(1)
     if subtitle:
         top.addWidget(muted(subtitle))

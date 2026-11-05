@@ -128,6 +128,9 @@ QListWidget {{ background: {SURFACE}; border: 1px solid {LINE}; border-radius: 1
 QListWidget::item {{ border-radius: 6px; padding: 5px 6px; }}
 QListWidget::item:selected {{ background: {ACCENT_SOFT}; border: 1px solid {ACCENT}; color: {FG}; }}
 QListWidget::item:hover:!selected {{ background: {RAISED}; }}
+QListWidget#effectList {{ background: transparent; border: none; padding: 0; }}
+QListWidget#effectList::item {{ background: {BG}; border: 1px solid {LINE}; border-radius: 10px; padding: 7px 8px; margin: 0 0 6px 0; }}
+QListWidget#effectList::item:selected {{ background: {BG}; border: 1px solid {ACCENT}; }}
 QListWidget#effectList::indicator {{ width: 15px; height: 15px; border-radius: 4px; border: 1px solid {LINE_STRONG}; background: {BG}; }}
 QListWidget#effectList::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url({CHECK}); }}
 
