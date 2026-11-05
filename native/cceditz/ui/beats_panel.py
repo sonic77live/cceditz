@@ -68,6 +68,7 @@ class BeatsPanel(QWidget):
         music = Section("1 · The music", label_width=96)
         self.source = QComboBox()
         self.source.currentIndexChanged.connect(self._update)
+        self.source.activated.connect(self._song_chosen)  # (only when the user picks one, not when the selection follows a clip)
         music.row("Song", self.source)
         self.analyze_button = button("Analyze beats", self.analyze, primary=True)
         self.half_button = button("÷ 2", lambda: self._rework(beat_tools.half_time), "Wrong tempo? Use every second beat")
@@ -234,6 +235,13 @@ class BeatsPanel(QWidget):
         self.source.blockSignals(False)
         self._update()
 
+    def _song_chosen(self, _index: int = 0) -> None:
+        """Choosing an analyzed song in the list makes the timeline follow its beats."""
+        asset = self._current()
+        if asset is not None and asset.beats and self.session.project.beat_asset != asset.id:
+            self.session.project.beat_asset = asset.id
+            self.session.commit()
+
     def _select_from_clip(self) -> None:
         clip = self.session.selected_clip
         if clip is not None and clip.type == "media":
@@ -256,7 +264,9 @@ class BeatsPanel(QWidget):
                 self.status.setText("Import a song or a video with music first.")
             elif analyzed:
                 shift = f", shifted {asset.beat_offset * 1000:+.0f} ms" if abs(asset.beat_offset) > 1e-6 else ""
-                self.status.setText(f"{asset.bpm:g} BPM · {len(asset.beats)} beats · {len(asset.hits)} hits{shift}")
+                active = " · the timeline follows this song" if self.session.project.beat_asset == asset.id else \
+                    " · not used by the timeline (choose it in the list to use it)"
+                self.status.setText(f"{asset.bpm:g} BPM · {len(asset.beats)} beats · {len(asset.hits)} hits{shift}{active}")
             else:
                 self.status.setText("Not analyzed yet.")
         self.stat_bpm.set(f"{asset.bpm:g}" if analyzed else "–")
@@ -326,6 +336,7 @@ class BeatsPanel(QWidget):
         if asset is None:
             return
         beat_tools.apply(asset, info)
+        self.session.project.beat_asset = asset.id  # the timeline now follows this song, and only this one
         self._listed = None
         self.session.commit()
         kind = "an even grid" if info.regular else "following the tempo changes"
@@ -385,7 +396,8 @@ class BeatsPanel(QWidget):
     def _montage(self) -> None:
         project = self.session.project
         assets = self._selected_assets()
-        music = [c for c in project.clips() if c.type == "media" and (project.asset(c.asset_id) or Asset("", "", "", "")).beats]
+        sources = ops.beat_source_ids(project) or set()
+        music = [c for c in project.clips() if c.type == "media" and c.asset_id in sources]
         start = min((c.start for c in music), default=0.0)
         end = max((c.end for c in music), default=0.0)
         try:

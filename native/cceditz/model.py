@@ -168,6 +168,7 @@ class Project:
     fps: int = 30
     background: str = "#000000"
     snap_beats: bool = True  # the timeline snaps to the beats of music clips
+    beat_asset: str = ""  # the song whose beats the timeline uses ("" = the analyzed music, whatever it is)
     assets: list[Asset] = field(default_factory=list)
     # The first track is the top lane of the timeline and is drawn on top of the others.
     tracks: list[Track] = field(default_factory=list)
@@ -229,6 +230,7 @@ class Project:
             fps=data.get("fps", 30),
             background=data.get("background", "#000000"),
             snap_beats=data.get("snap_beats", True),
+            beat_asset=data.get("beat_asset", ""),
             assets=[Asset(**a) for a in data.get("assets", [])],
             tracks=[Track(id=t["id"], clips=[clip(c) for c in t.get("clips", [])]) for t in data.get("tracks", [])],
         )

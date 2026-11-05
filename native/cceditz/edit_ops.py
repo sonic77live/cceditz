@@ -46,9 +46,22 @@ def clip_beat_times(project: Project, clip: Clip, kind: str = "beats") -> np.nda
     return cached
 
 
+def beat_source_ids(project: Project) -> set[str] | None:
+    """The assets whose beats the timeline uses: the song that was chosen in the Beats tab (`project.beat_asset`). If none was
+    chosen (older projects), the analyzed music files, or if there are none, every analyzed file. None: all of them."""
+    chosen = project.asset(project.beat_asset) if project.beat_asset else None
+    if chosen is not None:
+        return {chosen.id}
+    analyzed = [a for a in project.assets if a.beats]
+    music = [a for a in analyzed if a.kind == "audio"]
+    return {a.id for a in (music or analyzed)} if analyzed else None
+
+
 def project_beats(project: Project, kind: str = "beats") -> np.ndarray:
-    """All beat times of the project: the beats of every clip whose file has been analyzed."""
-    found = [clip_beat_times(project, clip, kind) for clip in project.clips()]
+    """The beat times of the project: those of the clips that play the chosen song (see `beat_source_ids`). Other clips,
+    such as videos with their own sound, have no say in the beats."""
+    sources = beat_source_ids(project)
+    found = [clip_beat_times(project, clip, kind) for clip in project.clips() if sources is None or clip.asset_id in sources]
     found = [f for f in found if len(f)]
     return np.unique(np.concatenate(found)) if found else np.empty(0)
 
