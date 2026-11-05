@@ -1,0 +1,723 @@
+"""The timeline: ruler, lanes with clips, keyframe rows and the playhead."""
+
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import dataclass, field
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFontMetrics, QKeyEvent, QLinearGradient, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
+
+from .. import animation as an
+from .. import edit_ops as ops
+from .. import fxlooks, remap
+from ..waveform import CACHE as WAVEFORMS, PEAKS_PER_SECOND
+import numpy as np
+from ..frames import snap_to_frame, timecode
+from ..model import Clip
+from ..session import Session
+from . import theme
+
+ASSET_MIME = "application/x-cceditz-asset"
+
+RULER_H = 28
+LANE_H = 40
+GAP = 4
+KEY_ROW_H = 24
+HANDLE = 8       # width in pixels of the trim handles at both ends of a clip
+SNAP_PX = 8      # how close (in pixels) something must be to snap to it
+KIND_COLORS = theme.CLIP_COLORS
+TEXT_COLOR = theme.CLIP_COLORS["text"]
+GUTTER = 44      # width of the lane labels on the left
+BEAT_COLOR = QColor(252, 211, 77, 46)
+
+
+@dataclass
+class _Drag:
+    kind: str  # scrub | move | trim_start | trim_end | key
+    clip: Clip | None = None
+    x0: float = 0.0
+    start: float = 0.0
+    duration: float = 0.0
+    source_in: float = 0.0
+    prev_start: float = 0.0
+    moving: list = field(default_factory=list)  # keys being dragged: (key, original time)
+    speed0: object = None  # the speed animation when a trim started
+    first: float = 0.0
+    last: float = 0.0
+
+
+class TimelineCanvas(QWidget):
+    keys_selected = Signal(int)  # how many keyframes are selected
+
+    def __init__(self, session: Session) -> None:
+        super().__init__()
+        self.session = session
+        self.pps = 80.0           # pixels per second
+        self.scroll_x = 0.0
+        self.ghost: tuple[int, float, float] | None = None  # (lane, start, duration) while dragging media over
+        self.snap_line: float | None = None
+        self.selected_keys: set[str] = set()
+        self._drag: _Drag | None = None
+
+        self.setMinimumHeight(RULER_H + 5 * (LANE_H + GAP) + 24)
+        self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        session.changed.connect(self.update)
+        session.live_changed.connect(self.update)
+        session.selection_changed.connect(self._selection_changed)
+        session.player.time_changed.connect(self._time_changed)
+        WAVEFORMS.ready.connect(lambda _path: self.update())
+
+    # --- coordinates ----------------------------------------------------------------------------
+
+    @property
+    def project(self):
+        return self.session.project
+
+    @property
+    def playhead(self) -> float:
+        return self.session.player.time
+
+    def _offset(self) -> float:
+        return self.width() / 2  # second 0 starts in the middle of the view
+
+    def x_of(self, sec: float) -> float:
+        return self._offset() + sec * self.pps - self.scroll_x
+
+    def sec_at(self, x: float) -> float:
+        return (x + self.scroll_x - self._offset()) / self.pps
+
+    def time_at(self, x: float) -> float:
+        return max(0.0, self.sec_at(x))
+
+    def _frame(self, sec: float) -> float:
+        return snap_to_frame(sec, self.project.fps)
+
+    def _lanes_top(self) -> float:
+        return RULER_H + 4
+
+    def lane_top(self, lane: int) -> float:
+        return self._lanes_top() + lane * (LANE_H + GAP)
+
+    def lane_at(self, y: float) -> int:
+        lane = int((y - self._lanes_top()) // (LANE_H + GAP))
+        return min(len(self.project.tracks) - 1, max(0, lane))
+
+    def _tolerance(self) -> float:
+        return SNAP_PX / self.pps
+
+    def _keys_top(self) -> float:
+        return self.lane_top(len(self.project.tracks)) + 6
+
+    # --- looking up what is under the mouse --------------------------------------------------------
+
+    def _clip_at(self, x: float, y: float) -> tuple[Clip, str] | None:
+        lane = int((y - self._lanes_top()) // (LANE_H + GAP))
+        if not 0 <= lane < len(self.project.tracks) or (y - self._lanes_top()) % (LANE_H + GAP) > LANE_H:
+            return None
+        for clip in reversed(self.project.tracks[lane].clips):
+            x0, x1 = self.x_of(clip.start), self.x_of(clip.end)
+            if x0 <= x <= x1:
+                if x1 - x0 > 3 * HANDLE and x - x0 < HANDLE:
+                    return clip, "trim_start"
+                if x1 - x0 > 3 * HANDLE and x1 - x < HANDLE:
+                    return clip, "trim_end"
+                return clip, "move"
+        return None
+
+    def _animated_rows(self):
+        clip = self.session.selected_clip
+        if clip is None:
+            return []
+        rows = []
+        for name, label, *_ in an.PROPS:
+            prop = getattr(clip.transform, name)
+            if prop.keys:
+                rows.append((label, prop))
+        return rows
+
+    def _key_at(self, x: float, y: float):
+        clip = self.session.selected_clip
+        for row, (_, prop) in enumerate(self._animated_rows()):
+            cy = self._keys_top() + row * KEY_ROW_H + KEY_ROW_H / 2
+            for key in prop.keys:
+                if abs(x - self.x_of(clip.start + key.time)) <= 7 and abs(y - cy) <= 9:
+                    return key
+        return None
+
+    # --- painting ------------------------------------------------------------------------------------
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width()
+        p.fillRect(self.rect(), QColor(theme.SURFACE))
+
+        for lane in range(len(self.project.tracks)):
+            ghost = self.ghost is not None and self.ghost[0] == lane
+            p.fillRect(QRectF(0, self.lane_top(lane), w, LANE_H), QColor(255, 255, 255, 26) if ghost else QColor(theme.LANE if lane % 2 == 0 else theme.LANE_ALT))
+        zero = self.x_of(0)
+        if zero > 0:  # the area before second 0 is darker
+            p.fillRect(QRectF(0, self._lanes_top(), zero, len(self.project.tracks) * (LANE_H + GAP)), QColor(0, 0, 0, 90))
+
+        self._paint_beats(p)
+        p.setPen(QColor(theme.MUTED))
+        for lane in range(len(self.project.tracks)):
+            p.drawText(QRectF(10, self.lane_top(lane), GUTTER, LANE_H), Qt.AlignmentFlag.AlignVCenter, f"{lane + 1}")
+        fm = QFontMetrics(p.font())
+        selected = self.session.selected_id
+        for lane, track in enumerate(self.project.tracks):
+            for clip in track.clips:
+                self._paint_clip(p, fm, clip, lane, clip.id == selected)
+
+        self._paint_keys(p)
+
+        if self.ghost:
+            lane, start, duration = self.ghost
+            p.setPen(QPen(QColor("white"), 2, Qt.PenStyle.DashLine))
+            p.setBrush(QColor(255, 255, 255, 64))
+            p.drawRoundedRect(QRectF(self.x_of(start), self.lane_top(lane), duration * self.pps, LANE_H), 4, 4)
+        if self.snap_line is not None:
+            p.setPen(QPen(QColor("#fcd34d"), 1))
+            p.drawLine(QPointF(self.x_of(self.snap_line), RULER_H), QPointF(self.x_of(self.snap_line), self.lane_top(len(self.project.tracks))))
+
+        self._paint_ruler(p)
+        self._paint_beat_ticks(p)
+        self._paint_playhead(p)
+
+    def _paint_beats(self, p: QPainter) -> None:
+        """A faint line through all lanes at every beat of the music (analyzed in the Beats tab)."""
+        beats = ops.project_beats(self.project)
+        if len(beats) < 2:
+            return
+        xs = self._offset() + beats * self.pps - self.scroll_x
+        if (xs[-1] - xs[0]) / len(xs) < 5:  # zoomed out too far: lines would only be a smear
+            return
+        top, bottom = self.lane_top(0), self.lane_top(len(self.project.tracks)) - GAP
+        p.setPen(QPen(BEAT_COLOR, 1))
+        for x in xs[(xs > -1) & (xs < self.width() + 1)]:
+            p.drawLine(QPointF(x, top), QPointF(x, bottom))
+
+    def _paint_clip(self, p: QPainter, fm: QFontMetrics, clip: Clip, lane: int, selected: bool) -> None:
+        asset = self.project.asset(clip.asset_id) if clip.type == "media" else None
+        if clip.type == "solid":
+            color = QColor(clip.color)
+        else:
+            color = QColor(KIND_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else ""), "#6b7280"))
+        rect = QRectF(self.x_of(clip.start), self.lane_top(lane), clip.duration * self.pps, LANE_H)
+        if rect.right() < 0 or rect.left() > self.width():
+            return
+        body = rect.adjusted(0, 1, 0, -1)
+        p.setPen(Qt.PenStyle.NoPen)
+        gradient = QLinearGradient(body.topLeft(), body.bottomLeft())
+        gradient.setColorAt(0, color.lighter(112))
+        gradient.setColorAt(1, color.darker(115))
+        p.setBrush(gradient)
+        p.drawRoundedRect(body, 5, 5)
+        if asset is not None and (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio)):
+            self._paint_waveform(p, clip, asset, body)
+        if rect.width() > 3 * HANDLE:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 55))
+            p.drawRoundedRect(QRectF(body.left(), body.top(), HANDLE, body.height()), 4, 4)
+            p.drawRoundedRect(QRectF(body.right() - HANDLE, body.top(), HANDLE, body.height()), 4, 4)
+        if selected:
+            p.setPen(QPen(QColor("white"), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(body.adjusted(1, 1, -1, -1), 5, 5)
+        if clip.type == "text":
+            name = "T  " + clip.text.replace("\n", " ")
+        elif clip.type == "solid":
+            name = "Solid"
+        elif clip.type == "adjust":
+            name = "Adjustment layer"
+        else:
+            name = asset.name if asset else "Missing media"
+            if not remap.is_plain(clip):
+                speed = clip.transform.speed
+                name += f"   ⏩ {speed.value:g}%" if not speed.keys else "   ⏩ ramp"
+        badge = len([e for e in clip.effects if e.enabled])
+        label_width = max(0.0, rect.width() - 2 * HANDLE - 4 - (30 if badge else 0))
+        text_rect = QRectF(rect.left() + HANDLE + 3, rect.top() + 1, label_width, LANE_H)
+        elided = fm.elidedText(name, Qt.TextElideMode.ElideRight, int(label_width))
+        p.setPen(QColor(0, 0, 0, 120))
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        p.setPen(QColor("white"))
+        p.drawText(text_rect.translated(0, -1), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        if badge and rect.width() > 60:
+            pill = QRectF(rect.right() - HANDLE - 28, rect.top() + 6, 24, 14)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 110))
+            p.drawRoundedRect(pill, 7, 7)
+            p.setPen(QColor("white"))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, f"fx{badge}")
+
+    def _paint_waveform(self, p: QPainter, clip: Clip, asset, body: QRectF) -> None:
+        peaks = WAVEFORMS.peaks(asset.path)
+        if peaks is None or len(peaks) < 2:
+            return
+        left, right = max(body.left(), 0.0), min(body.right(), float(self.width()))
+        if right - left < 2:
+            return
+        xs = np.arange(int(left), int(right) + 1, 2.0)
+        local = np.clip((xs - body.left()) / self.pps, 0, clip.duration)
+        index = ((clip.source_in + remap.source_offset(clip, local)) * PEAKS_PER_SECOND).astype(int)
+        index = np.clip(index, 0, len(peaks) - 1)
+        heights = peaks[index]
+        full = asset.kind == "audio"
+        mid = body.center().y() if full else body.bottom() - 9
+        amp = (body.height() * 0.42) if full else 8.0
+        p.setPen(QPen(QColor(255, 255, 255, 120 if full else 90), 1.4))
+        for x, h in zip(xs, heights):
+            p.drawLine(QPointF(x, mid - h * amp), QPointF(x, mid + h * amp if full else mid))
+
+    def _paint_keys(self, p: QPainter) -> None:
+        clip = self.session.selected_clip
+        rows = self._animated_rows()
+        if clip is None or not rows:
+            return
+        top = self._keys_top()
+        p.setPen(QPen(QColor(theme.LINE), 1))
+        p.drawLine(QPointF(0, top - 3), QPointF(self.width(), top - 3))
+        for row, (label, prop) in enumerate(rows):
+            cy = top + row * KEY_ROW_H + KEY_ROW_H / 2
+            p.fillRect(QRectF(self.x_of(clip.start), cy - KEY_ROW_H / 2 + 3, clip.duration * self.pps, KEY_ROW_H - 6), QColor(255, 255, 255, 14))
+            p.setPen(QColor(theme.MUTED))
+            p.drawText(QPointF(8, cy + 4), label)
+            for key in prop.keys:
+                self._paint_key(p, self.x_of(clip.start + key.time), cy, key.ease, key.id in self.selected_keys)
+
+    @staticmethod
+    def _paint_key(p: QPainter, x: float, y: float, ease: str, selected: bool) -> None:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#fcd34d") if selected else QColor("white"))
+        r = 5.5
+        if ease == "ease":
+            p.drawEllipse(QPointF(x, y), r, r)
+        elif ease == "hold":
+            p.drawRect(QRectF(x - r + 1, y - r + 1, 2 * r - 2, 2 * r - 2))
+        else:
+            p.drawPolygon(QPolygonF([QPointF(x, y - r - 1), QPointF(x + r + 1, y), QPointF(x, y + r + 1), QPointF(x - r - 1, y)]))
+
+    def _paint_ruler(self, p: QPainter) -> None:
+        p.fillRect(QRectF(0, 0, self.width(), RULER_H), QColor(theme.SURFACE))
+        p.setPen(QPen(QColor(theme.LINE), 1))
+        p.drawLine(QPointF(0, RULER_H), QPointF(self.width(), RULER_H))
+        step = next((s for s in (1, 2, 5, 10, 30, 60, 120, 300) if s * self.pps >= 60), 600)
+        first = max(0, math.ceil(self.sec_at(0) / step))
+        n = first
+        while self.x_of(n * step) < self.width():
+            x = self.x_of(n * step)
+            sec = n * step
+            label = f"{sec}s" if sec < 60 else f"{sec // 60}:{sec % 60:02d}"
+            p.setPen(QColor(theme.MUTED))
+            p.drawLine(QPointF(x, RULER_H - 10), QPointF(x, RULER_H))
+            p.drawText(QPointF(x + 4, RULER_H - 6), label)
+            n += 1
+
+    def _paint_beat_ticks(self, p: QPainter) -> None:
+        beats = ops.project_beats(self.project)
+        if not len(beats):
+            return
+        xs = self._offset() + beats * self.pps - self.scroll_x
+        p.setPen(QPen(QColor(theme.BEAT), 1))
+        for x in xs[(xs > 0) & (xs < self.width())]:
+            p.drawLine(QPointF(x, RULER_H - 5), QPointF(x, RULER_H - 1))
+
+    def _paint_playhead(self, p: QPainter) -> None:
+        x = self.x_of(self.playhead)
+        p.setPen(QPen(QColor("white"), 2))
+        p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
+        label = timecode(self.playhead, self.project.fps)
+        width = p.fontMetrics().horizontalAdvance(label) + 12
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("white"))
+        p.drawRoundedRect(QRectF(x - width / 2, 0, width, 18), 4, 4)
+        p.setPen(QColor("black"))
+        p.drawText(QRectF(x - width / 2, 0, width, 18), Qt.AlignmentFlag.AlignCenter, label)
+
+    # --- time and selection changes ----------------------------------------------------------------------
+
+    def _selection_changed(self) -> None:
+        self.selected_keys.clear()
+        self.keys_selected.emit(0)
+        self.update()
+
+    def _time_changed(self, _time: float) -> None:
+        if self.session.player.playing:  # keep the playhead in view while playing
+            x = self.x_of(self.playhead)
+            if x < 0 or x > self.width():
+                self.scroll_x = self._offset() + self.playhead * self.pps - 40
+        self.update()
+
+    def set_zoom(self, pps: float, anchor_x: float | None = None) -> None:
+        pps = min(300.0, max(10.0, pps))
+        anchor = self.width() / 2 if anchor_x is None else anchor_x
+        sec = self.sec_at(anchor)
+        self.pps = pps
+        self.scroll_x = max(0.0, self._offset() + sec * pps - anchor)
+        self.update()
+
+    # --- mouse -----------------------------------------------------------------------------------------------
+
+    def mousePressEvent(self, e) -> None:
+        self.setFocus()
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        x, y = e.position().x(), e.position().y()
+        if y < RULER_H:
+            self._drag = _Drag("scrub")
+            self.session.player.seek(self._frame(self.time_at(x)))
+            return
+
+        key = self._key_at(x, y)
+        if key is not None:
+            self._start_key_drag(key, x, bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+            return
+
+        hit = self._clip_at(x, y)
+        if hit is None:
+            if y < self.lane_top(len(self.project.tracks)):
+                self.session.select(None)
+            return
+        clip, part = hit
+        self.session.select(clip.id)
+        self._drag = _Drag(part, clip, x0=x, start=clip.start, duration=clip.duration,
+                           source_in=clip.source_in, prev_start=clip.start, speed0=copy.deepcopy(clip.transform.speed))
+
+    def mouseMoveEvent(self, e) -> None:
+        x, y = e.position().x(), e.position().y()
+        if self._drag is None:
+            hit = self._clip_at(x, y)
+            self.setCursor(Qt.CursorShape.SizeHorCursor if hit and hit[1] != "move" or self._key_at(x, y) is not None
+                           else Qt.CursorShape.ArrowCursor)
+            return
+        drag = self._drag
+        if drag.kind == "scrub":
+            self.session.player.seek(self._frame(self.time_at(x)))
+            return
+        dx = (x - drag.x0) / self.pps
+        if drag.kind == "move":
+            self._move(drag, dx, y)
+        elif drag.kind == "trim_end":
+            self._trim_end(drag, dx)
+        elif drag.kind == "trim_start":
+            self._trim_start(drag, dx)
+        elif drag.kind == "key":
+            self._move_keys(drag, dx)
+        self.session.touch()
+
+    def mouseReleaseEvent(self, e) -> None:
+        drag, self._drag = self._drag, None
+        self.snap_line = None
+        if drag is not None and drag.kind != "scrub":
+            self.session.commit()
+        self.update()
+
+    # --- dragging clips --------------------------------------------------------------------------------------------
+
+    def _move(self, d: _Drag, dx: float, y: float) -> None:
+        project, clip = self.project, d.clip
+        want = max(0.0, self._frame(ops.snap_clip(project, d.start + dx, clip.duration, self.playhead, self._tolerance(), clip.id)))
+        from_lane, to = project.lane_of(clip.id), self.lane_at(y)
+        # Land in the nearest free spot; if the lane under the pointer has no room, stay in the current one.
+        start = ops.fit(project, to, want, clip.duration, clip.id)
+        if start is None:
+            to = from_lane
+            start = ops.fit(project, from_lane, want, clip.duration, clip.id)
+            if start is None:
+                start = clip.start
+        clip.start = start
+        self.snap_line = ops.touching(project, start, clip.duration, self.playhead, clip.id)
+        ops.move_to_lane(project, clip, to)
+
+    def _trim_end(self, d: _Drag, dx: float) -> None:
+        project, clip = self.project, d.clip
+        _, next_start = ops.neighbours(project, clip)
+        end = ops.nearest(project, d.start + d.duration + dx, self.playhead, self._tolerance(), clip.id)
+        if end is None:
+            end = d.start + d.duration + dx
+        length = min(ops.max_length(project, clip), next_start - d.start, max(ops.min_length(project), end - d.start))
+        clip.duration = self._frame(length)
+        self.snap_line = ops.touching(project, clip.start, clip.duration, self.playhead, clip.id)
+
+    def _trim_start(self, d: _Drag, dx: float) -> None:
+        project, clip = self.project, d.clip
+        prev_end, _ = ops.neighbours(project, clip)
+        end_sec = d.start + d.duration
+        can_extend = clip.type == "media" and (project.asset(clip.asset_id) or None) is not None and project.asset(clip.asset_id).kind != "image"
+        start = ops.nearest(project, d.start + dx, self.playhead, self._tolerance(), clip.id)
+        if start is None:
+            start = d.start + dx
+        start = min(end_sec - ops.min_length(project), max(prev_end, start))
+        if can_extend:
+            rate = float(d.speed0.value if not d.speed0.keys else an.value_at(d.speed0, 0)) / 100
+            room = d.source_in / rate if rate > 1e-9 else float("inf")
+            start = max(start, d.start - room)  # cannot start before the file does
+        start = self._frame(start)
+        an.shift_keys(clip.transform, d.prev_start - start)  # keyframes stay on the same picture content
+        d.prev_start = start
+        clip.start = start
+        clip.duration = end_sec - start
+        if can_extend:  # the file position moves with the speed of the clip
+            clip.transform.speed = remap.trimmed_speed(d.speed0, start - d.start)
+            clip.source_in = d.source_in + float(remap.integral(d.speed0, start - d.start))
+        self.snap_line = ops.touching(project, clip.start, clip.duration, self.playhead, clip.id)
+
+    # --- keyframes ------------------------------------------------------------------------------------------------------
+
+    def _start_key_drag(self, key, x: float, shift: bool) -> None:
+        clip = self.session.selected_clip
+        if shift:
+            self.selected_keys ^= {key.id}
+        elif key.id not in self.selected_keys:
+            self.selected_keys = {key.id}
+        self.keys_selected.emit(len(self.selected_keys))
+        moving = [(k, k.time) for _, k in an.all_keys(clip.transform) if k.id in self.selected_keys]
+        if moving:
+            times = [t for _, t in moving]
+            self._drag = _Drag("key", clip, x0=x, moving=moving, first=min(times), last=max(times))
+        self.update()
+
+    def _move_keys(self, d: _Drag, dx: float) -> None:
+        # Keys stay on whole frames and inside the clip.
+        delta = min(d.clip.duration - d.last, max(-d.first, self._frame(dx)))
+        for key, original in d.moving:
+            key.time = original + delta
+        for prop in d.clip.transform.props():
+            prop.keys.sort(key=lambda k: k.time)
+
+    # --- commands (also used by the toolbar) -------------------------------------------------------------------------------
+
+    def split(self) -> None:
+        if ops.split(self.project, self.playhead, self.session.selected_id):
+            self.session.commit()
+
+    def add_solid(self) -> None:
+        clip = ops.add_solid(self.project, self.playhead)
+        if clip:
+            self.session.select(clip.id)
+            self.session.commit()
+
+    def add_adjustment(self) -> None:
+        clip = fxlooks.add_adjustment(self.project, self.playhead, max(1.0, min(5.0, self.project.duration() or 5.0)))
+        if clip:
+            self.session.select(clip.id)
+            self.session.commit()
+
+    def add_text(self) -> None:
+        clip = ops.add_text(self.project, self.playhead)
+        if clip:
+            self.session.select(clip.id)
+            self.session.commit()
+
+    def delete_selected(self) -> None:
+        clip = self.session.selected_clip
+        if clip is None:
+            return
+        if self.selected_keys:
+            an.remove_keys(clip.transform, self.selected_keys, self.playhead - clip.start)
+            self.selected_keys.clear()
+            self.keys_selected.emit(0)
+        else:
+            ops.remove_clip(self.project, clip.id)
+            self.session.select(None)
+        self.session.commit()
+
+    def set_ease(self, kind: str | None = None) -> None:
+        """Sets the easing of the selected keys; without an argument it toggles easy ease on and off."""
+        clip = self.session.selected_clip
+        if clip is None or not self.selected_keys:
+            return
+        keys = [k for _, k in an.all_keys(clip.transform) if k.id in self.selected_keys]
+        if kind is None:
+            kind = "linear" if all(k.ease == "ease" for k in keys) else "ease"
+        an.set_ease(clip.transform, self.selected_keys, kind)
+        self.session.commit()
+
+    def jump_to_key(self, direction: int) -> None:
+        clip = self.session.selected_clip
+        if clip is None:
+            return
+        half = 0.5 / self.project.fps
+        times = [clip.start + t for t in an.key_times(clip.transform)]
+        target = next((t for t in (reversed(times) if direction < 0 else times)
+                       if (t < self.playhead - half if direction < 0 else t > self.playhead + half)), None)
+        if target is not None:
+            self.session.player.seek(self._frame(target))
+
+    # --- keyboard ----------------------------------------------------------------------------------------------------------
+
+    def keyPressEvent(self, e: QKeyEvent) -> None:
+        key = e.key()
+        if e.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
+            return super().keyPressEvent(e)
+        step = 1 / self.project.fps
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            self.delete_selected()
+        elif key == Qt.Key.Key_S:
+            self.split()
+        elif key == Qt.Key.Key_Left:
+            self.session.player.seek(max(0.0, self._frame(self.playhead - step)))
+        elif key == Qt.Key.Key_Right:
+            self.session.player.seek(self._frame(self.playhead + step))
+        elif key == Qt.Key.Key_J:
+            self.jump_to_key(-1)
+        elif key == Qt.Key.Key_K:
+            self.jump_to_key(1)
+        elif key == Qt.Key.Key_F9:
+            self.set_ease()
+        elif key == Qt.Key.Key_Space:
+            self.session.player.toggle()
+        else:
+            super().keyPressEvent(e)
+
+    # --- scrolling and zooming ----------------------------------------------------------------------------------------------
+
+    def wheelEvent(self, e) -> None:
+        delta = e.angleDelta().y() or e.angleDelta().x()
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.set_zoom(self.pps * (1.15 if delta > 0 else 1 / 1.15), e.position().x())
+        else:
+            limit = (self.project.duration() + 10) * self.pps
+            self.scroll_x = min(limit, max(0.0, self.scroll_x - delta))
+            self.update()
+
+    # --- dropping media from the media browser -----------------------------------------------------------------------------------
+
+    def _dragged_asset(self, e):
+        if not e.mimeData().hasFormat(ASSET_MIME):
+            return None
+        return self.project.asset(bytes(e.mimeData().data(ASSET_MIME)).decode())
+
+    def dragEnterEvent(self, e) -> None:
+        if self._dragged_asset(e):
+            e.acceptProposedAction()
+
+    def dragMoveEvent(self, e) -> None:
+        asset = self._dragged_asset(e)
+        if asset is None:
+            return
+        duration = ops.asset_length(self.project, asset)
+        lane = self.lane_at(e.position().y())
+        want = max(0.0, self._frame(ops.snap_clip(self.project, self.time_at(e.position().x()), duration, self.playhead, self._tolerance())))
+        start = ops.fit(self.project, lane, want, duration)
+        if start is None:  # no room in this lane: not a valid drop target
+            self.ghost = None
+            e.ignore()
+        else:
+            self.ghost = (lane, start, duration)
+            self.snap_line = ops.touching(self.project, start, duration, self.playhead)
+            e.acceptProposedAction()
+        self.update()
+
+    def dragLeaveEvent(self, e) -> None:
+        self.ghost = self.snap_line = None
+        self.update()
+
+    def dropEvent(self, e) -> None:
+        asset = self._dragged_asset(e)
+        if asset is None or self.ghost is None:
+            return
+        lane, start, _ = self.ghost
+        clip = ops.make_media_clip(self.project, asset, start)
+        self.project.tracks[lane].clips.append(clip)
+        self.ghost = self.snap_line = None
+        self.session.select(clip.id)
+        self.session.commit()
+        e.acceptProposedAction()
+
+
+class TimelinePanel(QWidget):
+    """The timeline with its toolbar."""
+
+    def __init__(self, session: Session) -> None:
+        super().__init__()
+        self.canvas = TimelineCanvas(session)
+
+        def button(text: str, handler, tip: str = "") -> QPushButton:
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # keys keep going to the timeline
+            b.clicked.connect(handler)
+            return b
+
+        def divider() -> QFrame:
+            line = QFrame()
+            line.setFrameShape(QFrame.Shape.VLine)
+            line.setStyleSheet(f"color: {theme.LINE_STRONG};")
+            line.setFixedHeight(20)
+            return line
+
+        toolbar = QFrame()
+        toolbar.setObjectName("header")
+        toolbar.setStyleSheet(f"QFrame#header {{ border-top: 1px solid {theme.LINE}; border-bottom: 1px solid {theme.LINE}; }}")
+        bar = QHBoxLayout(toolbar)
+        bar.setContentsMargins(10, 6, 10, 6)
+        bar.setSpacing(6)
+        bar.addWidget(button("+ Solid", self.canvas.add_solid, "Add a solid color at the playhead"))
+        bar.addWidget(button("+ Text", self.canvas.add_text, "Add a text clip at the playhead"))
+        bar.addWidget(button("+ Adjust", self.canvas.add_adjustment, "Add an adjustment layer: its effects apply to everything below it"))
+        bar.addSpacing(4)
+        bar.addWidget(divider())
+        bar.addSpacing(4)
+        bar.addWidget(button("Split  S", self.canvas.split, "Cut at the playhead"))
+        bar.addWidget(button("Delete  Del", self.canvas.delete_selected, "Delete the selected clip or keyframes"))
+        self.key_label = QLabel()
+        self.key_label.setObjectName("muted")
+        bar.addSpacing(4)
+        bar.addWidget(self.key_label)
+        self.key_buttons = [
+            button("Ease  F9", lambda: self.canvas.set_ease("ease"), "Smooth in and out"),
+            button("Linear", lambda: self.canvas.set_ease("linear")),
+            button("Hold", lambda: self.canvas.set_ease("hold"), "Jump to the next value"),
+        ]
+        for b in self.key_buttons:
+            bar.addWidget(b)
+        bar.addStretch(1)
+        self.snap_beats = QCheckBox("Snap to beats")
+        self.snap_beats.setToolTip("Clips and the playhead snap to the beats of analyzed music (Beats tab)")
+        self.snap_beats.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.snap_beats.setChecked(session.project.snap_beats)
+        self.snap_beats.toggled.connect(self._snap_beats_toggled)
+        bar.addWidget(self.snap_beats)
+        self.session = session
+        bar.addSpacing(10)
+        bar.addWidget(divider())
+        bar.addSpacing(10)
+        zoom_label = QLabel("Zoom")
+        zoom_label.setObjectName("muted")
+        bar.addWidget(zoom_label)
+        zoom = QSlider(Qt.Orientation.Horizontal)
+        zoom.setRange(10, 300)
+        zoom.setValue(int(self.canvas.pps))
+        zoom.setFixedWidth(130)
+        zoom.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        zoom.valueChanged.connect(lambda v: self.canvas.set_zoom(float(v)))
+        bar.addWidget(zoom)
+        self.zoom = zoom
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(toolbar)
+        layout.addWidget(self.canvas, 1)
+
+        self.canvas.keys_selected.connect(self._keys_selected)
+        self._keys_selected(0)
+
+    def _snap_beats_toggled(self, on: bool) -> None:
+        if self.session.project.snap_beats != on:
+            self.session.project.snap_beats = on
+            self.session.commit()
+
+    def _keys_selected(self, count: int) -> None:
+        self.key_label.setText(f"{count} keyframe{'s' if count != 1 else ''}" if count else "")
+        self.key_label.setVisible(count > 0)
+        for b in self.key_buttons:
+            b.setVisible(count > 0)

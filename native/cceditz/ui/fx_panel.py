@@ -1,0 +1,350 @@
+"""The FX tab: the effects of the selected clip, with one-click looks and transitions."""
+
+from __future__ import annotations
+
+import copy
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu,
+                               QToolButton, QVBoxLayout, QWidget)
+
+from .. import effects as fx
+from .. import fxlooks
+from ..model import Clip, Effect, new_id
+from ..session import Session
+from . import theme
+from .widgets import ColorButton, NumberField, Section, button, icon_button, muted, panel_layout, scroll_area
+
+WINDOW_SHORT = {"always": "always", "start": "at start", "end": "at end", "beats": "on beats", "hits": "on hits"}
+
+
+class FXPanel(QWidget):
+    def __init__(self, session: Session) -> None:
+        super().__init__()
+        self.session = session
+        self._building = False
+        self._keep_editor = False
+        self._selected_effect: str | None = None
+
+        self.title = muted("")
+        outer = panel_layout(self, "Effects")
+        outer.itemAt(0).layout().addWidget(self.title)
+
+        self.empty = muted("Select a clip on the timeline to give it effects. An adjustment layer (+ Adjust) applies "
+                           "its effects to everything below it.", wrap=True)
+        self.body = QWidget()
+        column = QVBoxLayout(self.body)
+        column.setContentsMargins(0, 0, 8, 0)
+        column.setSpacing(10)
+
+        # --- add buttons
+        add = QToolButton()
+        add.setText("+ Effect")
+        add.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        add.setMenu(self._effect_menu())
+        looks = QToolButton()
+        looks.setText("Looks")
+        looks.setToolTip("Replace the effects by a ready-made look")
+        looks.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        looks.setMenu(self._looks_menu())
+        transitions = QToolButton()
+        transitions.setText("Transitions")
+        transitions.setToolTip("An effect burst when this clip starts or ends")
+        transitions.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        transitions.setMenu(self._transition_menu())
+        for b in (add, looks, transitions):
+            b.setObjectName("menuButton")
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        add.setObjectName("menuButtonPrimary")
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        for b in (add, looks, transitions):
+            bar.addWidget(b)
+        bar.addStretch(1)
+        column.addLayout(bar)
+
+        # --- the stack
+        self.list = QListWidget()
+        self.list.setObjectName("effectList")
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.list.setMinimumHeight(120)
+        self.list.setMaximumHeight(190)
+        self.list.currentRowChanged.connect(self._row_changed)
+        self.list.itemChanged.connect(self._item_toggled)
+        column.addWidget(self.list)
+        tools = QHBoxLayout()
+        tools.setSpacing(4)
+        self.up = icon_button("▲", lambda: self._move(-1), "Move up (applied earlier)")
+        self.down = icon_button("▼", lambda: self._move(1), "Move down (applied later)")
+        self.duplicate = icon_button("⧉", self._duplicate, "Duplicate")
+        self.remove = icon_button("✕", self._remove, "Remove")
+        for b in (self.up, self.down, self.duplicate, self.remove):
+            tools.addWidget(b)
+        tools.addStretch(1)
+        self.stack_hint = muted("", wrap=False)
+        tools.addWidget(self.stack_hint)
+        column.addLayout(tools)
+
+        # --- the selected effect
+        self.editor = Section("Effect")
+        self.name_label = QLabel()
+        self.name_label.setStyleSheet("font-weight: 600; font-size: 14px;")
+        self.info_label = muted("", wrap=True)
+        self.editor.body.addWidget(self.name_label)
+        self.editor.body.addWidget(self.info_label)
+        self.amount = NumberField(0, 100, 50, 0, " %")
+        self.amount.valueChanged.connect(lambda v: self._set("amount", v))
+        self.editor.row("Amount", self.amount)
+        self.window_box = QComboBox()
+        for key, label in fx.WINDOWS:
+            self.window_box.addItem(label, key)
+        self.window_box.activated.connect(lambda _: self._set("window", self.window_box.currentData()))
+        self.editor.row("When", self.window_box)
+        self.length = NumberField(0.05, 3, 0.25, 2, " s", 0.05, slider=False)
+        self.length.valueChanged.connect(lambda v: self._set("length", v))
+        self.length_row = self.editor.row("Lasts", self.length, False)
+        self.window_note = muted("", wrap=True)
+        self.editor.body.addWidget(self.window_note)
+        self.params_host = QWidget()
+        self.params_layout = QVBoxLayout(self.params_host)
+        self.params_layout.setContentsMargins(0, 0, 0, 0)
+        self.params_layout.setSpacing(8)
+        self.editor.body.addWidget(self.params_host)
+        column.addWidget(self.editor)
+        column.addStretch(1)
+
+        outer.addWidget(self.empty)
+        self.scroll = scroll_area(self.body)
+        outer.addWidget(self.scroll, 1)
+
+        for signal in (session.changed, session.selection_changed):
+            signal.connect(self.refresh)
+        self.refresh()
+
+    # --- menus --------------------------------------------------------------------------------------------------------
+
+    def _effect_menu(self) -> QMenu:
+        menu = QMenu(self)
+        for group in fx.GROUPS:
+            sub = menu.addMenu(group)
+            for name, spec in fx.SPECS.items():
+                if spec.group == group:
+                    action = sub.addAction(name)
+                    action.setToolTip(spec.info)
+                    action.triggered.connect(lambda _=False, n=name: self._add(n))
+        return menu
+
+    def _looks_menu(self) -> QMenu:
+        menu = QMenu(self)
+        for name in fxlooks.LOOKS:
+            menu.addAction(name).triggered.connect(lambda _=False, n=name: self._look(n))
+        menu.addSeparator()
+        menu.addAction("Remove all effects").triggered.connect(self._clear)
+        return menu
+
+    def _transition_menu(self) -> QMenu:
+        menu = QMenu(self)
+        for where, title in (("start", "At the start of the clip"), ("end", "At the end of the clip")):
+            sub = menu.addMenu(title)
+            for name in fxlooks.TRANSITIONS:
+                sub.addAction(name).triggered.connect(lambda _=False, n=name, w=where: self._transition(n, w))
+        menu.addSeparator()
+        menu.addAction("Remove transitions").triggered.connect(self._clear_transitions)
+        return menu
+
+    # --- showing --------------------------------------------------------------------------------------------------------
+
+    def _clip(self) -> Clip | None:
+        return self.session.selected_clip
+
+    def refresh(self, *_args) -> None:
+        if self._keep_editor:
+            return
+        clip = self._clip()
+        self.empty.setVisible(clip is None)
+        self.scroll.setVisible(clip is not None)
+        self.title.setText("")
+        if clip is None:
+            return
+        kinds = {"adjust": "Adjustment layer", "text": "Text", "solid": "Solid"}
+        asset = self.session.project.asset(clip.asset_id) if clip.type == "media" else None
+        self.title.setText(kinds.get(clip.type) or (asset.name[:28] if asset else "Clip"))
+        self._building = True
+        previous = self._selected_effect
+        self.list.clear()
+        for effect in clip.effects:
+            if effect.type not in fx.SPECS:
+                continue
+            item = QListWidgetItem(f"{effect.type}   ·   {WINDOW_SHORT.get(effect.window, effect.window)}")
+            item.setData(Qt.ItemDataRole.UserRole, effect.id)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if effect.enabled else Qt.CheckState.Unchecked)
+            if effect.params.get("_transition"):
+                item.setToolTip(f"Transition: {effect.params['_transition']}")
+            self.list.addItem(item)
+        row = next((i for i in range(self.list.count()) if self.list.item(i).data(Qt.ItemDataRole.UserRole) == previous),
+                   0 if self.list.count() else -1)
+        self.list.setCurrentRow(row)
+        self._building = False
+        self._show_editor()
+        has = self.list.count() > 0
+        for b in (self.up, self.down, self.duplicate, self.remove):
+            b.setEnabled(has)
+        self.stack_hint.setText("" if has else "No effects yet")
+
+    def _current(self) -> Effect | None:
+        clip, item = self._clip(), self.list.currentItem()
+        if clip is None or item is None:
+            return None
+        return next((e for e in clip.effects if e.id == item.data(Qt.ItemDataRole.UserRole)), None)
+
+    def _show_editor(self) -> None:
+        effect = self._current()
+        self.editor.setVisible(effect is not None)
+        if effect is None:
+            self._selected_effect = None
+            return
+        self._selected_effect = effect.id
+        spec = fx.SPECS[effect.type]
+        self._building = True
+        self.name_label.setText(effect.type)
+        self.info_label.setText(spec.info)
+        self.amount.setValue(effect.amount)
+        self.window_box.setCurrentIndex(self.window_box.findData(effect.window))
+        self.length.setValue(effect.length)
+        self.length_row.setVisible(effect.window != "always")
+        self.window_note.setVisible(effect.window in ("beats", "hits"))
+        self.window_note.setText("Analyze music in the Beats tab and put it on the timeline: the effect then fires exactly "
+                                 "on the frame of every " + ("beat." if effect.window == "beats" else "hit."))
+        while self.params_layout.count():
+            widget = self.params_layout.takeAt(0).widget()
+            if widget is not None:
+                widget.deleteLater()
+        for param in spec.params:
+            self.params_layout.addWidget(self._param_row(effect, param))
+        self._building = False
+
+    def _param_row(self, effect: Effect, param: fx.Param) -> QWidget:
+        current = fx.value(effect, param.name)
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        label = muted(param.label)
+        label.setFixedWidth(86)
+        layout.addWidget(label)
+        if param.kind == "color":
+            widget = ColorButton(str(current), param.label)
+            widget.colorChanged.connect(lambda c, n=param.name: self._set_param(n, c))
+            layout.addWidget(widget)
+            layout.addStretch(1)
+        elif param.kind == "choice":
+            widget = QComboBox()
+            widget.addItems(param.choices)
+            widget.setCurrentText(str(current))
+            widget.activated.connect(lambda _=0, w=widget, n=param.name: self._set_param(n, w.currentText()))
+            layout.addWidget(widget, 1)
+        else:
+            decimals = 1 if (param.maximum - param.minimum) <= 10 else 0
+            widget = NumberField(param.minimum, param.maximum, float(current), decimals)
+            widget.valueChanged.connect(lambda v, n=param.name: self._set_param(n, v))
+            layout.addWidget(widget, 1)
+        return row
+
+    # --- editing --------------------------------------------------------------------------------------------------------
+
+    def _commit(self, merge: str | None = None, rebuild: bool = True) -> None:
+        """Saves the change. While a slider is dragged the editor must stay as it is (`rebuild=False`)."""
+        self._keep_editor = not rebuild
+        try:
+            self.session.commit(merge)
+        finally:
+            self._keep_editor = False
+
+    def _set(self, attr: str, value) -> None:
+        effect = self._current()
+        if effect is None or self._building:
+            return
+        setattr(effect, attr, value)
+        self._commit(f"{effect.id}:{attr}", rebuild=attr == "window")
+
+    def _set_param(self, name: str, value) -> None:
+        effect = self._current()
+        if effect is None or self._building:
+            return
+        effect.params[name] = value
+        self._commit(f"{effect.id}:{name}", rebuild=False)
+
+    def _row_changed(self, _row: int) -> None:
+        if not self._building:
+            self._show_editor()
+
+    def _item_toggled(self, item: QListWidgetItem) -> None:
+        clip = self._clip()
+        if clip is None or self._building:
+            return
+        effect = next((e for e in clip.effects if e.id == item.data(Qt.ItemDataRole.UserRole)), None)
+        if effect is not None:
+            effect.enabled = item.checkState() == Qt.CheckState.Checked
+            self._commit()
+
+    def _add(self, type_: str) -> None:
+        clip = self._clip()
+        if clip is None:
+            return
+        effect = fx.new_effect(type_)
+        clip.effects.append(effect)
+        self._selected_effect = effect.id
+        self._commit()
+
+    def _look(self, name: str) -> None:
+        clip = self._clip()
+        if clip is None:
+            return
+        fxlooks.apply_look(clip, name)
+        self._selected_effect = clip.effects[0].id if clip.effects else None
+        self._commit()
+
+    def _transition(self, name: str, where: str) -> None:
+        clip = self._clip()
+        if clip is not None:
+            fxlooks.apply_transition(clip, name, where)
+            self._commit()
+
+    def _clear_transitions(self) -> None:
+        clip = self._clip()
+        if clip is not None:
+            fxlooks.clear_transitions(clip)
+            self._commit()
+
+    def _clear(self) -> None:
+        clip = self._clip()
+        if clip is not None and clip.effects:
+            clip.effects = []
+            self._commit()
+
+    def _remove(self) -> None:
+        clip, effect = self._clip(), self._current()
+        if clip is not None and effect is not None:
+            clip.effects = [e for e in clip.effects if e.id != effect.id]
+            self._selected_effect = None
+            self._commit()
+
+    def _duplicate(self) -> None:
+        clip, effect = self._clip(), self._current()
+        if clip is not None and effect is not None:
+            copied = copy.deepcopy(effect)
+            copied.id = new_id()
+            clip.effects.insert(clip.effects.index(effect) + 1, copied)
+            self._selected_effect = copied.id
+            self._commit()
+
+    def _move(self, direction: int) -> None:
+        clip, effect = self._clip(), self._current()
+        if clip is None or effect is None:
+            return
+        i = clip.effects.index(effect)
+        j = i + direction
+        if 0 <= j < len(clip.effects):
+            clip.effects[i], clip.effects[j] = clip.effects[j], clip.effects[i]
+            self._commit()

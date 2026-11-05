@@ -1,0 +1,285 @@
+"""The Clip tab: position, scale, rotation, 3D, opacity and speed of the selected clip (all with keyframes), how it
+blends and fits, its sound, and one-click keyframe presets."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QMessageBox, QSlider, QToolButton, QVBoxLayout, QWidget
+
+from .. import animation as an
+from .. import edit_ops as ops
+from .. import fx
+from ..compositor import BLEND_MODES, FIT_MODES
+from ..session import Session
+from . import theme
+from .widgets import ColorButton, NumberField, Section, button, muted, panel_layout, scroll_area
+
+
+class _PropRow(QWidget):
+    def __init__(self, name: str, label: str, unit: str, minimum: float, maximum: float, controls: "EffectControls") -> None:
+        super().__init__()
+        self.name = name
+        self.controls = controls
+
+        self.stopwatch = self._tool("○", "Animate: add a keyframe at the playhead")
+        self.label = QLabel(label)
+        self.label.setObjectName("muted")
+        self.spin = QDoubleSpinBox()
+        self.spin.setRange(minimum, maximum)
+        self.spin.setDecimals(2)
+        self.spin.setSuffix(f" {unit}")
+        self.spin.setFixedWidth(104)
+        self.spin.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.prev = self._tool("◀", "Previous keyframe")
+        self.key = self._tool("◇", "Add or remove a keyframe at the playhead")
+        self.next = self._tool("▶", "Next keyframe")
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(2)
+        row.addWidget(self.stopwatch)
+        row.addWidget(self.label, 1)
+        row.addWidget(self.spin)
+        row.addSpacing(4)
+        for b in (self.prev, self.key, self.next):
+            row.addWidget(b)
+
+        self.stopwatch.clicked.connect(lambda: controls.edit(lambda prop, t: an.toggle_animated(prop, t), name))
+        self.key.clicked.connect(lambda: controls.edit(lambda prop, t: an.toggle_key(prop, t), name))
+        self.prev.clicked.connect(lambda: controls.jump(name, -1))
+        self.next.clicked.connect(lambda: controls.jump(name, 1))
+        self.spin.valueChanged.connect(lambda v: controls.edit(lambda prop, t: an.set_value(prop, t, v), name, merge=True))
+
+    @staticmethod
+    def _tool(text: str, tip: str) -> QToolButton:
+        b = QToolButton()
+        b.setText(text)
+        b.setToolTip(tip)
+        b.setAutoRaise(True)
+        b.setFixedSize(26, 26)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        b.setObjectName("keyButton")
+        return b
+
+
+class EffectControls(QWidget):
+    def __init__(self, session: Session) -> None:
+        super().__init__()
+        self.session = session
+        self._loading = False
+
+        self.title = muted("")
+        outer = panel_layout(self, "Clip")
+        outer.itemAt(0).layout().addWidget(self.title)
+        self.empty = muted("Select a clip on the timeline to edit its properties.", wrap=True)
+        outer.addWidget(self.empty)
+
+        self.content = QWidget()
+        column = QVBoxLayout(self.content)
+        column.setContentsMargins(0, 0, 8, 0)
+        column.setSpacing(10)
+
+        self.rows = {name: _PropRow(name, label, unit, lo, hi, self) for name, label, unit, lo, hi in an.PROPS}
+
+        transform = Section("Transform")
+        for name in ("x", "y", "scale", "rotation", "opacity"):
+            transform.body.addWidget(self.rows[name])
+        column.addWidget(transform)
+        self.transform_3d = Section("3D")
+        for name in ("rot_x", "rot_y"):
+            self.transform_3d.body.addWidget(self.rows[name])
+        self.transform_3d.body.addWidget(muted("Tilt and turn with perspective. Keyframe them for flips and card spins.", wrap=True))
+        column.addWidget(self.transform_3d)
+
+        self.speed_section = Section("Speed")
+        self.speed_section.body.addWidget(self.rows["speed"])
+        self.speed_section.body.addWidget(muted("100 % is normal. Animate it (the circle) for speed ramps; the sound follows.", wrap=True))
+        column.addWidget(self.speed_section)
+
+        self.layer_section = Section("Layer")
+        self.blend_box = QComboBox()
+        for name in BLEND_MODES:
+            self.blend_box.addItem(name.capitalize(), name)
+        self.blend_box.activated.connect(lambda _: self._set_attr("blend", self.blend_box.currentData()))
+        self.layer_section.row("Blend", self.blend_box)
+        self.fit_box = QComboBox()
+        for name, label in (("fit", "Fit inside"), ("fill", "Fill (crop)"), ("stretch", "Stretch"), ("blur", "Blurred background")):
+            self.fit_box.addItem(label, name)
+        self.fit_box.activated.connect(lambda _: self._set_attr("fit", self.fit_box.currentData()))
+        self.fit_row = self.layer_section.row("Fit", self.fit_box)
+        self.color_button = ColorButton("#7c6cff", "Solid color")
+        self.color_button.colorChanged.connect(lambda c: self._set_attr("color", c))
+        self.color_row = self.layer_section.row("Color", self.color_button, False)
+        self.layer_note = muted("Use Add or Screen to lay light leaks and overlays over footage. “Blurred background” "
+                                "fills a vertical video with a blurred copy of a wide clip.", wrap=True)
+        self.layer_section.body.addWidget(self.layer_note)
+        column.addWidget(self.layer_section)
+
+        self.audio_section = Section("Sound")
+        self.volume = NumberField(0, 300, 100, 0, " %")
+        self.volume.valueChanged.connect(lambda v: self._set_attr("volume", v / 100, f"volume"))
+        self.audio_section.row("Volume", self.volume)
+        self.fade_in = NumberField(0, 5, 0, 2, " s", 0.05, slider=False)
+        self.fade_in.valueChanged.connect(lambda v: self._set_attr("fade_in", v, "fade_in"))
+        self.audio_section.row("Fade in", self.fade_in, False)
+        self.fade_out = NumberField(0, 5, 0, 2, " s", 0.05, slider=False)
+        self.fade_out.valueChanged.connect(lambda v: self._set_attr("fade_out", v, "fade_out"))
+        self.audio_section.row("Fade out", self.fade_out, False)
+        column.addWidget(self.audio_section)
+
+        self._build_presets(column)
+        column.addStretch(1)
+        self.scroll = scroll_area(self.content)
+        outer.addWidget(self.scroll, 1)
+
+        for signal in (session.changed, session.live_changed, session.selection_changed):
+            signal.connect(self.refresh)
+        session.player.time_changed.connect(self.refresh)
+        self.refresh()
+
+    # --- presets section -----------------------------------------------------------------------------------------
+
+    def _build_presets(self, column: QVBoxLayout) -> None:
+        self.preset_section = Section("Keyframe presets", expanded=False)
+
+        def block(parent: Section | QVBoxLayout, title: str, items: list[str], handler) -> QComboBox:
+            combo = QComboBox()
+            combo.addItems(items)
+            line = QWidget()
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(combo, 1)
+            row.addWidget(button("Apply", handler))
+            holder = parent.body if isinstance(parent, Section) else parent
+            holder.addWidget(muted(title))
+            holder.addWidget(line)
+            return combo
+
+        self.intro_combo = block(self.preset_section, "Intro (first moments of the clip)", fx.INTROS, self._apply_intro)
+        self.beat_combo = block(self.preset_section, "On every beat of the music", fx.BEAT_EFFECTS, self._apply_beat_effect)
+        self.strength = QSlider(Qt.Orientation.Horizontal)
+        self.strength.setRange(5, 100)
+        self.strength.setValue(50)
+        self.strength.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.preset_section.row("Strength", self.strength)
+        self.ramp_host = QWidget()
+        host = QVBoxLayout(self.ramp_host)
+        host.setContentsMargins(0, 0, 0, 0)
+        host.setSpacing(6)
+        self.ramp_combo = block(host, "Speed ramp (around the playhead)", fx.SPEED_RAMPS, self._apply_ramp)
+        self.preset_section.body.addWidget(self.ramp_host)
+        self.preset_section.body.addWidget(muted("Presets are ordinary keyframes: edit them on the timeline afterwards. "
+                                                 "For effects that react to the music without keyframes, use the FX tab.", wrap=True))
+        column.addWidget(self.preset_section)
+
+    # --- showing the selected clip ---------------------------------------------------------------------
+
+    def _local(self) -> float:
+        clip = self.session.selected_clip
+        return min(max(self.session.player.time - clip.start, 0.0), clip.duration) if clip else 0.0
+
+    def refresh(self, *_args) -> None:
+        clip = self.session.selected_clip
+        self.empty.setVisible(clip is None)
+        self.scroll.setVisible(clip is not None)
+        if clip is None:
+            self.title.setText("")
+            return
+        project = self.session.project
+        asset = project.asset(clip.asset_id) if clip.type == "media" else None
+        timed = asset is not None and asset.kind in ("video", "audio")
+        visual = clip.type != "adjust" and not (asset is not None and asset.kind == "audio")
+        sounds = asset is not None and (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio))
+        names = {"text": "Text", "solid": "Solid", "adjust": "Adjustment layer"}
+        self.title.setText(names.get(clip.type) or (asset.name[:30] if asset else "Clip"))
+
+        self._loading = True
+        self.speed_section.setVisible(timed)
+        self.transform_3d.setVisible(visual)
+        self.layer_section.setVisible(visual)
+        self.fit_row.setVisible(clip.type == "media")
+        self.layer_note.setVisible(clip.type == "media")
+        self.color_row.setVisible(clip.type == "solid")
+        self.audio_section.setVisible(sounds)
+        self.ramp_host.setVisible(timed)
+        self.preset_section.setVisible(clip.type != "adjust")
+        self.blend_box.setCurrentIndex(self.blend_box.findData(clip.blend))
+        self.fit_box.setCurrentIndex(self.fit_box.findData(clip.fit))
+        self.color_button.setColor(clip.color)
+        self.volume.setValue(clip.volume * 100)
+        self.fade_in.setValue(clip.fade_in)
+        self.fade_out.setValue(clip.fade_out)
+        self._loading = False
+
+        local = self._local()
+        for name, row in self.rows.items():
+            prop = getattr(clip.transform, name)
+            animated = bool(prop.keys)
+            if abs(row.spin.value() - an.value_at(prop, local)) > 1e-9:  # (an unchanged value must not reformat the text being typed)
+                row.spin.blockSignals(True)
+                row.spin.setValue(an.value_at(prop, local))
+                row.spin.blockSignals(False)
+            row.stopwatch.setText("●" if animated else "○")
+            row.stopwatch.setProperty("animated", animated)
+            row.stopwatch.style().unpolish(row.stopwatch)
+            row.stopwatch.style().polish(row.stopwatch)
+            for b in (row.prev, row.key, row.next):
+                b.setVisible(animated)
+            row.prev.setEnabled(an.neighbour_key(prop, local, -1) is not None)
+            row.next.setEnabled(an.neighbour_key(prop, local, 1) is not None)
+            row.key.setText("◆" if an.key_at(prop, local) else "◇")
+
+    # --- editing ----------------------------------------------------------------------------------------------
+
+    def edit(self, change, name: str, merge: bool = False) -> None:
+        clip = self.session.selected_clip
+        if clip is None:
+            return
+        change(getattr(clip.transform, name), self._local())
+        if name == "speed":
+            ops.clamp_to_source(self.session.project, clip)  # a faster clip must not run past the end of its file
+        self.session.commit(f"{clip.id}:{name}" if merge else None)
+
+    def jump(self, name: str, direction: int) -> None:
+        clip = self.session.selected_clip
+        if clip is None:
+            return
+        key = an.neighbour_key(getattr(clip.transform, name), self._local(), direction)
+        if key is not None:
+            self.session.player.seek(clip.start + key.time)
+
+    def _set_attr(self, attr: str, value, merge: str | None = None) -> None:
+        clip = self.session.selected_clip
+        if clip is None or self._loading or getattr(clip, attr) == value:
+            return
+        setattr(clip, attr, value)
+        self.session.commit(f"{clip.id}:{merge}" if merge else None)
+
+    # presets -------------------------------------------------------------------------------------------------
+
+    def _apply_to(self, change) -> None:
+        clip = self.session.selected_clip
+        if clip is None:
+            return
+        try:
+            change(clip)
+        except ValueError as error:
+            QMessageBox.information(self, "Animation", str(error))
+            return
+        self.session.commit()
+
+    def _apply_intro(self) -> None:
+        name, project = self.intro_combo.currentText(), self.session.project
+        self._apply_to(lambda c: fx.apply_intro(project, c, name))
+
+    def _apply_beat_effect(self) -> None:
+        name, project, strength = self.beat_combo.currentText(), self.session.project, float(self.strength.value())
+        self._apply_to(lambda c: fx.apply_beat_effect(project, c, name, fx.beats_in_clip(project, c), strength))
+
+    def _apply_ramp(self) -> None:
+        clip, project = self.session.selected_clip, self.session.project
+        if clip is None:
+            return
+        at = self.session.player.time - clip.start
+        name = self.ramp_combo.currentText()
+        self._apply_to(lambda c: fx.apply_speed_ramp(project, c, name, at))

@@ -1,0 +1,133 @@
+# CCEditz (desktop)
+
+A native video editor. The interface is Qt (PySide6); **all pictures and sound come from your system
+ffmpeg / ffprobe**, which must be installed and on the PATH
+(`winget install Gyan.FFmpeg`, or set `CCEDITZ_FFMPEG` to the folder that contains them).
+
+## Run
+
+```
+setup.bat        (once: creates .venv and installs PySide6 + numpy)
+CCEditz.bat      (starts the editor)
+```
+
+or `python -m cceditz` inside the environment.
+
+## How it works
+
+| Part | What it does |
+|---|---|
+| `ffmpeg.py` | Starts ffmpeg / ffprobe: probing files, decoding video frames and audio through pipes, single pictures for scrubbing and thumbnails |
+| `player.py` | Preview playback. While playing, every video clip gets its own ffmpeg process; clips that start within 0.6 s are started early, so cuts have no gap. Sound is mixed and played through Qt's audio output; its position is the playback clock, so picture and sound stay together |
+| `compositor.py` | Draws a frame: layers with position, scale, rotation, 3D tilt / turn with perspective, opacity, blend modes and fit modes, plus adjustment layers. The preview and the export use the same code |
+| `effects.py` | About 30 picture and camera effects (shake, twitch, zoom punch, RGB split, glitch, VHS, glow, blur, color grade, ...). An effect fires all the time, at the start / end of a clip, or on every beat / hit of the music, exactly on the frame. No keyframes needed; everything is deterministic, so preview and export match |
+| `textfx.py`, `textstyles.py` | Text engine: per-letter animation, glow, outlines, gradient / chrome fills, 3D extrusion, letter spacing and slant; 14 ready-made looks |
+| `fxlooks.py`, `autoedit.py` | One-click effect looks, transitions for cuts, beat packs, and an automatic montage that cuts your footage to the beat |
+| `export.py`, `segment.py` | Draws every frame at export size and pipes it to ffmpeg (H.264). Long exports are split into segments that render in parallel worker processes; ffmpeg joins them and mixes the audio (AAC) |
+| `edit_ops.py`, `animation.py`, `frames.py`, `history.py` | Editing rules (snapping, no overlaps, splitting), keyframes, the frame grid, undo / redo |
+| `remap.py`, `speedaudio.py` | Time remapping: the speed of a clip is a keyframable curve, and its integral says which moment of the file is shown. Sound of sped-up / slowed-down clips is resampled to match |
+| `beats.py` | Beat detection with numpy: onsets, tempo, beat tracking, and a perfectly even beat grid when the tempo is steady |
+| `fx.py` | Animation presets (intros, effects on every beat, speed ramps). They only write ordinary keyframes |
+| `captions.py` | Speech to text with word timestamps (faster-whisper, local) and turning words into styled text clips |
+| `youtube.py` | YouTube search and download with yt-dlp |
+| `ui/` | Project list, editor window, timeline, media browser, effect controls, dialogs |
+
+Projects are saved automatically as JSON in `%APPDATA%\CCEditz\projects`. They reference your media files
+by path (nothing is copied), so keep the files where they are.
+
+## Using it
+
+* **Media**: *Import…* or drop files on the media list; hover a video to scrub through it; drag it onto a lane.
+* **Timeline**: drag clips (also between lanes), drag the edges to trim, `S` splits at the playhead, `Del` deletes,
+  `←` `→` step one frame, mouse wheel scrolls, `Ctrl` + wheel zooms, `+ Solid` adds a color layer.
+  Clips snap to the playhead and to each other and can never overlap.
+* **Clip tab**: click the circle next to a property to animate it; keyframes appear under the lanes. Drag them, `Shift`
+  selects several, `F9` toggles easy ease, `J` / `K` jump between keyframes.
+* **Layers**: `+ Solid`, `+ Text` and `+ Adjust` (an adjustment layer applies its effects to everything below it).
+* `Space` plays and pauses, `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo.
+
+### Edit like a TikTok editor
+
+The right-hand tabs are *Clip* (transform, 3D, speed, blend, fit, sound), *Text*, *FX*, *Captions* and *Beats*.
+
+**FX tab**: *+ Effect* adds one of ~30 effects to the selected clip or adjustment layer. Every effect has an *Amount* and a
+*When*: all the time, at the start / end of the clip (transitions), or **on every beat / hit** of the analyzed music, lasting
+*Lasts* seconds. So “Zoom, on every beat” is a perfectly synced zoom punch for the whole song with no keyframes.
+
+| Group | Effects |
+|---|---|
+| Camera | Shake, Twitch, Zoom, Spin, Slide, Sway |
+| Glitch | RGB split, Glitch, VHS, Film grain, Flicker |
+| Light | Glow, Flash, Strobe, Light leak, Vignette, Letterbox |
+| Blur | Blur, Zoom blur, Motion blur |
+| Distort | Mirror, Wave, Bulge, Shockwave, Pixelate |
+| Color | Color grade, Black & white, Invert, Hue shift, Duotone, Posterize, Sharpen |
+
+*Looks* replaces the stack by a ready-made one (*Phonk drift*, *Ronaldo / sports*, *Movie trailer*, *Warm cinematic*, *VHS tape*,
+*Glitch hits*, *Neon night*, *Black & white drama*, *Dream*, *Bass drop*). *Transitions* puts a whip, spin, glitch, shake, slide,
+flash or shockwave on the start or end of a clip. Usual workflow: `+ Adjust`, then *Looks → Phonk drift*.
+
+**Text tab**: pick a look (*Phonk*, *Red alert*, *Neon glow*, *Chrome 3D*, *Gold 3D*, *Fire*, *Ice*, *Glitch RGB*, *Comic*, *Sticker*,
+*Hyper*, *Retro 80s*, *Blood*, *Cinematic*, *Clean*) and change anything: font, solid / gradient / chrome fill, two outlines, glow,
+3D depth and direction, letter spacing, slant. **Letter animation** (no keyframes): how letters appear (typewriter, pop, rise, drop,
+spin, bounce, zoom out, flip, slide, fade, glitch), per letter / word / line, optionally played backwards at the end; a continuous
+motion (wave, jitter, glitch, flicker, float, pulse, shake); and *Kick*, which makes the text pop on every beat or hit.
+Tilt or turn text (or any layer) in 3D with *3D tilt* / *3D turn* in the Clip tab.
+
+**Clip tab → Layer**: *Blend* (Add / Screen for light leaks and overlays), *Fit* (fill the frame, or fill a vertical video with a
+blurred copy of a wide clip). **Sound**: volume and fades.
+
+**Beats tab → Auto edit**: select videos in the media list (Ctrl-click for several) and *Build montage on the beat*; add a transition on
+every cut; or add a whole look over the edit as a *beat pack*.
+
+**Speed of the preview**: the preview draws heavy effect stacks a little smaller while playing to keep up; the export is always full
+quality. Long exports use several processes at once (about 3x faster on 8 cores for a 30 s edit).
+
+### YouTube (left tab)
+
+Type a search (or paste a link) and press Enter. Double-click a result, or use *Download video* / *Download audio only*:
+the file is saved to `%APPDATA%\CCEditz\downloads` and appears in your media, ready to drag onto the timeline.
+Downloads are up to 1080p. Only download what you have the right to use.
+
+### Time remapping (speed)
+
+Select a video or audio clip: *Speed* (100 % = normal) is in the effect controls. Click ⏱ to animate it and you get a
+speed ramp: the speed keys appear under the lanes like any other keyframes, and *Ease* gives smooth ramps.
+Presets (*Clip → Keyframe presets → Speed ramp*) build the common ones around the playhead: slow-mo dip, fast-slow-fast,
+freeze frame, and a slow-mo dip on every beat. The sound follows the speed (faster = higher, like tape).
+A clip shortens itself if a higher speed would run past the end of its file. Speed cannot go below 0 (no reverse yet).
+
+### Auto captions (right tab *Captions*)
+
+Pick the clip with speech, a speech model (the first use downloads it: 75 MB for *tiny*, ~150 MB for *base*), a look
+(*Phonk*, *Red alert*, *Neon*, *Ice*, *Clean*), how many words at a time, an intro animation (*Pop in*, *Bounce in*, *Zoom in*,
+*Slide up*, *Spin in*, *Shake in*, *Glitch in*) and optionally an effect on every beat. The result is a row of normal
+text clips: click one to fix a word, restyle (the *Apply to all captions* box restyles all of them), or edit its keyframes.
+*Rebuild with these settings* re-uses the recognized words, so trying other looks needs no waiting.
+Speech recognition runs on this computer; the “Skip parts without speech” filter helps with music, switch it off for rap.
+
+### Beat sync (right tab *Beats*)
+
+1. Choose a song and *Analyze beats* (finds BPM, every beat and the strong hits). Wrong tempo? *÷ 2* / *× 2*.
+2. Put the song on the timeline: beats show as yellow lines through all lanes, and clips, edges and the playhead snap to them
+   (switch with *Snap to beats*).
+3. *Cut selected clip to the beat* splits on every beat (or every 2nd, 4th… beat, or on the *hits*). *Move selected clip's
+   start to a beat* snaps a clip. *On every beat* presets (zoom punch, pulse, shake, wobble, bounce) key an effect exactly
+   onto the beats, for any clip including captions.
+4. Fine tuning: shift all beats by a frame, or put the nearest beat at the playhead where you hear it.
+   *Lock music tempo to the frame grid* changes the music clip's speed by a hair (e.g. 98.9 %), so every beat is a whole number
+   of frames from the last and each one is exactly on a frame.
+
+Beat positions are accurate to about 1 ms on a clean drum track, but everything on a timeline lives on whole frames,
+so a cut is at most half a frame from the beat unless you lock the tempo.
+
+## Tests
+
+```
+.venv\Scripts\python -m unittest discover -s tests
+```
+
+Two tests talk to the internet and are skipped by default: `set CCEDITZ_TEST_NETWORK=1` (YouTube search and download) and
+`set CCEDITZ_TEST_WHISPER=1` (speech recognition with Windows text-to-speech; downloads the tiny model).
+
+They use the installed ffmpeg to generate test media, and drive the real interface offscreen.
