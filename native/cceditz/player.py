@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 import time as _time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -50,8 +50,9 @@ def preview_size(project: Project, quality: str = "Auto") -> tuple[int, int]:
 # --- Pictures ---------------------------------------------------------------------------------------------
 
 
-SEEK_WINDOW = 12  # frames kept (and decoded in one go) for a clip that plays backwards
-SEEK_AHEAD = 15   # a jump forward of at most this many frames is decoded through instead of restarting the decoder
+SEEK_SECONDS = 1.0   # file time decoded in one go (a chunk) for a clip that plays backwards or jumps around
+SEEK_BYTES = 80e6    # most memory one chunk may take (a few chunks are kept)
+SEEK_AHEAD = 2       # chunks decoded ahead of the picture in the direction it moves (ffmpeg needs time to start)
 
 
 class Feed:
@@ -68,62 +69,77 @@ class Feed:
         self.rate = fps if plain else min(120.0, max(float(fps), asset.fps or float(fps)))
         self.size = size
         self.path = asset.path
-        self.src0 = float(remap.source_time(clip, base))  # position in the file of frame 0
+        # Position in the file of frame 0. It sits on the grid that starts at the clip's first picture (one frame every
+        # 1/rate), wherever the decoder starts: a worker of a parallel export that begins in the middle of the clip must
+        # pick exactly the frames a single run would, or a frame is repeated / skipped where the segments meet.
+        origin = float(remap.source_time(clip, 0.0))
+        steps = max(0, int(np.floor((float(remap.source_time(clip, base)) - origin) * self.rate + 1e-6)))
+        self.src0 = origin + steps / self.rate
         self.next_index = 0
         self.image: QImage | None = None
-        # A clip that plays backwards cannot be streamed in order: it keeps a window of decoded frames instead.
+        # A clip that plays backwards cannot be streamed in order: it is decoded chunk by chunk, in background
+        # threads, so the next chunk in the direction of travel is ready by the time the picture reaches it.
         self.seeking = not remap.is_forward(clip)
         self.reader: ffmpeg.FrameReader | None = None
         if self.seeking:
-            self.first = 0  # file frame number of window[0]
-            self.window: list[bytes] = []
-            self.ended = False
+            self.chunk = max(6, min(int(self.rate * SEEK_SECONDS), int(SEEK_BYTES / (size[0] * size[1] * 4))))  # frames per chunk
+            self.chunks: dict[int, Future] = {}
+            self.pool = ThreadPoolExecutor(max_workers=3)
+            self.closed = False
+            self.active: set[ffmpeg.FrameReader] = set()
             self.last_want = -1
+            self.direction = 0
+            self.shown: tuple[int, int] | None = None  # (chunk, index) of the picture in self.image
         else:
             self.reader = ffmpeg.FrameReader(asset.path, self.src0, self.rate, size[0], size[1])
 
     def _wanted(self, local: float) -> int:
         return int((float(remap.source_time(self.clip, local)) - self.src0) * self.rate + 1e-6)
 
-    # --- backwards playing: a window of frames around the wanted one ---------------------------------
+    # --- backwards playing: chunks of frames around the wanted one ------------------------------------
 
-    def _restart(self, want: int) -> None:
-        """Starts decoding at the wanted frame (going forward) or so that the window ends on it (going backward)."""
-        if self.reader is not None:
-            self.reader.stop()
-        self.first = max(0, want - SEEK_WINDOW + 1) if want < self.last_want else want
-        self.window, self.ended = [], False
-        self.reader = ffmpeg.FrameReader(self.path, self.first / self.rate, self.rate, self.size[0], self.size[1])
+    def _load(self, number: int) -> list[bytes]:
+        """Decodes the frames of one chunk (runs in a background thread)."""
+        reader = ffmpeg.FrameReader(self.path, number * self.chunk / self.rate, self.rate, self.size[0], self.size[1],
+                                    ahead=self.chunk)
+        self.active.add(reader)
+        frames: list[bytes] = []
+        try:
+            while len(frames) < self.chunk and not self.closed:
+                data, finished = reader.next_frame(block=True)
+                if data is None:
+                    if finished:
+                        break
+                    continue
+                frames.append(data)
+        finally:
+            reader.stop()
+            self.active.discard(reader)
+        return frames
 
     def _advance_seeking(self, local: float, block: bool) -> QImage | None:
         want = max(0, int(float(remap.source_time(self.clip, local)) * self.rate + 1e-6))
-        end = self.first + len(self.window)
-        if want < self.first or (want >= end and not self.ended and want > end + SEEK_AHEAD) or (
-                self.reader is None and not self.ended):
-            self._restart(want)
-        tries = 0
-        while self.reader is not None and self.first + len(self.window) <= want:
-            data, finished = self.reader.next_frame(block=block)
-            if data is None:
-                if finished:
-                    self.ended = True
-                    self.reader.stop()
-                    self.reader = None
-                elif block and tries < 60:  # (the export waits for the decoder)
-                    tries += 1
-                    continue
-                break
-            self.window.append(data)
-            if len(self.window) > 2 * SEEK_WINDOW:
-                self.window.pop(0)
-                self.first += 1
+        if self.last_want >= 0 and want != self.last_want:
+            self.direction = 1 if want > self.last_want else -1
         self.last_want = want
-        if self.window:
-            index = want - self.first
-            if 0 <= index < len(self.window):
-                self.image = to_image(self.window[index], *self.size)
-            elif index >= len(self.window) and self.ended:
-                self.image = to_image(self.window[-1], *self.size)  # past the last picture of the file
+        number, index = divmod(want, self.chunk)
+        if self.direction == 0:
+            needed = [number, number - 1, number + 1]
+        else:
+            needed = [number + self.direction * i for i in range(SEEK_AHEAD + 1)] + [number - self.direction]
+        needed = [n for n in needed if n >= 0]
+        for n in needed:
+            if n not in self.chunks:
+                self.chunks[n] = self.pool.submit(self._load, n)
+        for n in [n for n in self.chunks if n not in needed]:
+            if self.chunks[n].cancel() or self.chunks[n].done():  # (a chunk that is being decoded is let finish)
+                del self.chunks[n]
+        future = self.chunks[number]
+        if block or future.done():
+            frames = future.result()
+            if frames and self.shown != (number, index):
+                self.image = to_image(frames[min(index, len(frames) - 1)], *self.size)  # (past the end: the last picture)
+                self.shown = (number, index)
         return self.image
 
     def advance(self, local: float, block: bool = False) -> QImage | None:
@@ -153,6 +169,13 @@ class Feed:
         if self.reader is not None:
             self.reader.stop()
             self.reader = None
+        if self.seeking:
+            self.closed = True
+            for future in self.chunks.values():
+                future.cancel()
+            for reader in list(self.active):
+                reader.stop()
+            self.pool.shutdown(wait=False, cancel_futures=True)
 
 
 class PreviewEngine(QObject):

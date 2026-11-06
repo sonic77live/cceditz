@@ -190,15 +190,10 @@ def tidy(a: np.ndarray, ctx: "Context") -> np.ndarray:
 
 
 def blur_image(img: QImage, radius: float) -> QImage:
-    """A soft blur: shrink, then enlarge smoothly. Fast, and good enough for glow and blur effects."""
+    """A soft blur of a picture (see blur_array)."""
     if radius < 1.0:
         return img
-    f = max(2, int(radius / 2))
-    w, h = img.width(), img.height()
-    small = img.scaled(max(1, w // f), max(1, h // f), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    if f > 3:  # a second, gentler pass makes large blurs smoother
-        small = small.scaled(max(1, small.width() // 2), max(1, small.height() // 2), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    return small.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return to_image(blur_array(view(to_premultiplied(img)).copy(), radius))
 
 
 def resized(a: np.ndarray, width: int, height: int, smooth: bool = True) -> np.ndarray:
@@ -210,8 +205,18 @@ def resized(a: np.ndarray, width: int, height: int, smooth: bool = True) -> np.n
 
 
 def blur_array(a: np.ndarray, radius: float) -> np.ndarray:
-    blurred = blur_image(qimg(a), radius)  # (kept in a variable: the array below points into its memory)
-    return view(blurred).copy()
+    """A smooth Gaussian-like blur of a picture array. Big blurs are done on a smaller copy (fast), which is blurred properly
+    before it is enlarged, so no blocky steps show; `radius` is about the width of the blur in pixels."""
+    if radius < 1.0:
+        return a
+    from .effects_more import gaussian
+
+    sigma = radius * 0.5
+    h, w = a.shape[:2]
+    f = max(1, int(sigma / 3))  # the small copy keeps a blur of about 3 pixels, enough to hide its pixels
+    small = resized(a, max(1, w // f), max(1, h // f)) if f > 1 else a
+    blurred = np.clip(gaussian(small, sigma / f), 0, 255).astype(np.uint8)
+    return resized(blurred, w, h) if f > 1 else np.ascontiguousarray(blurred)
 
 
 _grids: dict[tuple, tuple] = {}
@@ -774,7 +779,7 @@ def at_time(effect: Effect, local: float) -> Effect:
     """The effect with its amount and parameters as animated at `local` seconds into the clip."""
     if not effect.keys and not effect.pkeys:
         return effect
-    from .animation import value_at
+    from .animation import color_at, value_at
     from .model import Prop
 
     changes = {}
@@ -783,8 +788,12 @@ def at_time(effect: Effect, local: float) -> Effect:
     animated = {n: ks for n, ks in effect.pkeys.items() if ks}
     if animated:
         params = dict(effect.params)
+        kinds = {p.name: p.kind for p in SPECS[effect.type].params}
         for name, keys in animated.items():
-            params[name] = value_at(Prop(float(params.get(name, 0.0)), keys), local)
+            if kinds.get(name) == "color":
+                params[name] = color_at(keys, local, str(params.get(name, "#ffffff")))
+            else:
+                params[name] = value_at(Prop(float(params.get(name, 0.0)), keys), local)
         changes["params"] = params
     return replace(effect, **changes)
 

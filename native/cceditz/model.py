@@ -61,12 +61,26 @@ class Transform:
     trim_start: Prop = field(default_factory=lambda: Prop(0))
     trim_end: Prop = field(default_factory=lambda: Prop(100))
     gain: Prop = field(default_factory=lambda: Prop(100))  # audio level in percent (keyframe it to duck music under a hit)
+    # Settings of a clip that can be animated too (shape size, text look, motion blur). Without keys the clip's own setting is
+    # used (`Clip.sh_w`, `TextStyle.size`, ...); with keys the animation replaces it (see animation.CLIP_ATTRS). The `value` of these is unused.
+    sh_w: Prop = field(default_factory=lambda: Prop(0))
+    sh_h: Prop = field(default_factory=lambda: Prop(0))
+    sh_radius: Prop = field(default_factory=lambda: Prop(0))
+    sh_inner: Prop = field(default_factory=lambda: Prop(0))
+    sh_stroke_w: Prop = field(default_factory=lambda: Prop(0))
+    motion_blur: Prop = field(default_factory=lambda: Prop(0))
+    text_size: Prop = field(default_factory=lambda: Prop(0))
+    text_spacing: Prop = field(default_factory=lambda: Prop(0))
+    text_stroke: Prop = field(default_factory=lambda: Prop(0))
+    text_skew: Prop = field(default_factory=lambda: Prop(0))
+    text_glow: Prop = field(default_factory=lambda: Prop(0))
 
     def props(self) -> list[Prop]:
         return [getattr(self, name) for name in PROP_NAMES]
 
 
-PROP_NAMES = ["x", "y", "scale", "rotation", "opacity", "speed", "rot_x", "rot_y", "time_map", "anchor_x", "anchor_y", "trim_start", "trim_end", "gain"]
+PROP_NAMES = ["x", "y", "scale", "rotation", "opacity", "speed", "rot_x", "rot_y", "time_map", "anchor_x", "anchor_y", "trim_start", "trim_end", "gain",
+              "sh_w", "sh_h", "sh_radius", "sh_inner", "sh_stroke_w", "motion_blur", "text_size", "text_spacing", "text_stroke", "text_skew", "text_glow"]
 
 
 @dataclass

@@ -16,7 +16,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QTransform
 
 from . import effects, masks, shapes, textfx
-from .animation import value_at
+from .animation import resolve, value_at
 from .model import Clip, Project
 
 # Returns the picture of a media clip at `local` seconds from the clip's start (or None).
@@ -48,6 +48,7 @@ def compose(project: Project, time: float, width: int, height: int, frame_for: F
         if soloing and not clip.solo:
             continue
         local = time - clip.start
+        clip = resolve(clip, local)  # animated shape size / text look / motion blur
         if clip.type == "adjust":
             canvas = _adjust(canvas, clip, local, ctx, k)
             continue
@@ -200,6 +201,7 @@ def _layer(canvas: QImage, clip: Clip, local: float, ctx: effects.Context, k: fl
         if not (matte.start <= time < matte.end):
             return  # the matte is not there: nothing shows
         mlocal = time - matte.start
+        matte = resolve(matte, mlocal)
         matte_image = _layer_image(matte, mlocal, ctx, k, frame_for, project)
         matte_opacity = min(1.0, max(0.0, value_at(matte.transform.opacity, mlocal) / 100))
 

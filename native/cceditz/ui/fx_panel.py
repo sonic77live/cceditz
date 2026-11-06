@@ -6,11 +6,11 @@ import copy
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu,
-                               QToolButton, QVBoxLayout, QWidget)
+                               QMessageBox, QToolButton, QVBoxLayout, QWidget)
 
 from .. import animation as an
 from .. import effects as fx
-from .. import fxlooks
+from .. import fxlooks, overlays
 from ..model import Clip, Effect, Prop, new_id
 from ..session import Session
 from . import theme
@@ -79,6 +79,18 @@ class FXPanel(QWidget):
         self.transition_chips.picked.connect(lambda n: self._transition_chip(n))
         transitions_section.body.addWidget(self.transition_chips)
         column.addWidget(transitions_section)
+        overlays_section = Section("Overlays · on the cut at the playhead")
+        self.overlay_chips = ChipGroup(list(overlays.NAMES))
+        self.overlay_chips.set_current(None)
+        self.overlay_chips.picked.connect(self._overlay_chip)
+        overlays_section.body.addWidget(self.overlay_chips)
+        overlays_section.body.addWidget(muted("Adds a short animated adjustment layer on the cut nearest to the playhead (or at the "
+                                              "playhead). Its keyframes and effects can be edited like any other. To lay your own light "
+                                              "leak footage over a cut, select it and use the button below.", wrap=True))
+        self.screen_button = button("Use the selected clip as an overlay (Screen)", self._screen_overlay,
+                                    "Blends the clip over everything below it and drops its black")
+        overlays_section.body.addWidget(self.screen_button)
+        column.addWidget(overlays_section)
 
         stack_title = Section("Effect stack")
         self.stack_section = stack_title
@@ -410,6 +422,7 @@ class FXPanel(QWidget):
             widget.colorChanged.connect(lambda c, n=param.name: self._set_param(n, c))
             layout.addWidget(widget)
             layout.addStretch(1)
+            self._add_key_buttons(layout, param.name, widget)
         elif param.kind == "choice":
             widget = QComboBox()
             widget.addItems(param.choices)
@@ -421,20 +434,36 @@ class FXPanel(QWidget):
             widget = NumberField(param.minimum, param.maximum, float(current), decimals)
             widget.valueChanged.connect(lambda v, n=param.name: self._set_param(n, v))
             layout.addWidget(widget, 1)
-            # every number can be keyframed: stopwatch, then (while animated) previous / key / next
-            watch = icon_button("\u25c7", lambda _=False, n=param.name: self._edit_param_keys(n, an.toggle_animated),
-                                "Animate this value: keyframes over the clip", 24)
-            prev = icon_button("\u25c0", lambda _=False, n=param.name: self._jump_param_key(n, -1), "Previous keyframe", 24)
-            key = icon_button("\u25c7", lambda _=False, n=param.name: self._edit_param_keys(n, an.toggle_key), "Keyframe at the playhead", 24)
-            nxt = icon_button("\u25b6", lambda _=False, n=param.name: self._jump_param_key(n, 1), "Next keyframe", 24)
-            for b in (watch, prev, key, nxt):
-                layout.addWidget(b)
-            self._param_rows[param.name] = (widget, watch, key, prev, nxt)
-            self._show_param(effect, param.name)
+            self._add_key_buttons(layout, param.name, widget)  # every number can be keyframed
+        self._show_param(effect, param.name)
         return row
 
+    def _add_key_buttons(self, layout, name: str, widget) -> None:
+        """Stopwatch, then (while animated) previous / key / next, for a number or a color."""
+        watch = icon_button("\u25c7", lambda _=False, n=name: self._edit_param_keys(n, an.toggle_animated),
+                            "Animate this value: keyframes over the clip", 24)
+        prev = icon_button("\u25c0", lambda _=False, n=name: self._jump_param_key(n, -1), "Previous keyframe", 24)
+        key = icon_button("\u25c7", lambda _=False, n=name: self._edit_param_keys(n, an.toggle_key), "Keyframe at the playhead", 24)
+        nxt = icon_button("\u25b6", lambda _=False, n=name: self._jump_param_key(n, 1), "Next keyframe", 24)
+        for b in (watch, prev, key, nxt):
+            layout.addWidget(b)
+        self._param_rows[name] = (widget, watch, key, prev, nxt)
+
+    @staticmethod
+    def _is_color(effect: Effect, name: str) -> bool:
+        return any(p.name == name and p.kind == "color" for p in fx.SPECS[effect.type].params)
+
     def _param_prop(self, effect: Effect, name: str) -> Prop:
-        return Prop(float(fx.value(effect, name)), effect.pkeys.get(name, []))
+        current = fx.value(effect, name)
+        value = float(an.pack_color(str(current))) if self._is_color(effect, name) else float(current)
+        return Prop(value, effect.pkeys.get(name, []))
+
+    def _store_param(self, effect: Effect, name: str, prop: Prop) -> None:
+        effect.params[name] = an.unpack_color(prop.value) if self._is_color(effect, name) else prop.value
+        if prop.keys:
+            effect.pkeys[name] = prop.keys
+        else:
+            effect.pkeys.pop(name, None)
 
     def _show_param(self, effect: Effect, name: str) -> None:
         row = self._param_rows.get(name)
@@ -444,7 +473,10 @@ class FXPanel(QWidget):
         prop, local = self._param_prop(effect, name), self._local()
         animated = bool(prop.keys)
         was, self._building = self._building, True
-        widget.setValue(an.value_at(prop, local))
+        if self._is_color(effect, name):
+            widget.setColor(an.color_at(prop.keys, local, str(fx.value(effect, name))))
+        else:
+            widget.setValue(an.value_at(prop, local))
         self._building = was
         watch.setText("\u25c6" if animated else "\u25c7")
         key.setText("\u25c6" if an.key_at(prop, local) else "\u25c7")
@@ -458,12 +490,14 @@ class FXPanel(QWidget):
         if effect is None:
             return
         prop = self._param_prop(effect, name)
-        change(prop, self._local())
-        effect.params[name] = prop.value
-        if prop.keys:
-            effect.pkeys[name] = prop.keys
+        if self._is_color(effect, name) and prop.keys and change is an.toggle_animated:  # switching off keeps the color shown now
+            prop.value = float(an.pack_color(an.color_at(prop.keys, self._local(), "#ffffff")))
+            prop.keys = []
+        elif self._is_color(effect, name) and prop.keys and change is an.toggle_key and an.key_at(prop, self._local()) is None:
+            an.set_value(prop, self._local(), float(an.pack_color(an.color_at(prop.keys, self._local(), "#ffffff"))))
         else:
-            effect.pkeys.pop(name, None)
+            change(prop, self._local())
+        self._store_param(effect, name, prop)
         self._commit()
 
     def _jump_param_key(self, name: str, direction: int) -> None:
@@ -502,9 +536,8 @@ class FXPanel(QWidget):
             return
         if name in effect.pkeys and effect.pkeys[name]:  # an animated value: the change becomes a keyframe at the playhead
             prop = self._param_prop(effect, name)
-            an.set_value(prop, self._local(), float(value))
-            effect.pkeys[name] = prop.keys
-            effect.params[name] = prop.value
+            an.set_value(prop, self._local(), float(an.pack_color(str(value))) if self._is_color(effect, name) else float(value))
+            self._store_param(effect, name, prop)
         else:
             effect.params[name] = value
         self._commit(f"{effect.id}:{name}", rebuild=effect.type == "Remove background" and name == "model")
@@ -552,6 +585,22 @@ class FXPanel(QWidget):
     def _transition_chip(self, name: str) -> None:
         self._transition(name, "start")
         self.transition_chips.set_current(name)
+
+    def _overlay_chip(self, name: str) -> None:
+        project = self.session.project
+        clip = overlays.place(project, name, self.session.player.time)
+        self.overlay_chips.set_current(None)
+        if clip is None:
+            QMessageBox.information(self, "Overlays", "There is no free place for this overlay at the playhead. Move the playhead or free a lane.")
+            return
+        self.session.select(clip.id)
+        self.session.commit()
+
+    def _screen_overlay(self) -> None:
+        if self._clip() is not None:
+            for target in self._clips():
+                overlays.blend_as_overlay(target)
+            self._commit()
 
     def _transition(self, name: str, where: str) -> None:
         if self._clip() is not None:

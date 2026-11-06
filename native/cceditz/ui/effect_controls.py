@@ -22,7 +22,9 @@ from .widgets import ColorButton, NumberField, Section, button, muted, panel_lay
 
 
 SLIDER_RANGE = {"x": (-2000, 2000), "y": (-2000, 2000), "anchor_x": (-1000, 1000), "anchor_y": (-1000, 1000), "scale": (0, 200), "rotation": (-180, 180), "opacity": (0, 100),
-                "rot_x": (-180, 180), "rot_y": (-180, 180), "speed": (0, 200)}
+                "rot_x": (-180, 180), "rot_y": (-180, 180), "speed": (0, 200), "sh_w": (0, 2000), "sh_h": (0, 2000), "sh_radius": (0, 500),
+                "sh_inner": (5, 95), "sh_stroke_w": (0, 100), "motion_blur": (0, 720), "text_size": (10, 400), "text_spacing": (-50, 200),
+                "text_stroke": (0, 60), "text_skew": (-45, 45), "text_glow": (0, 120)}
 
 
 SPEED_CHIPS = {"Slow-mo dip": "Slow-mo dip at playhead", "Fast-slow-fast": "Fast - slow - fast at playhead",
@@ -153,6 +155,7 @@ class EffectControls(QWidget):
         column.setSpacing(10)
 
         self.rows = {name: _PropRow(name, label, unit, lo, hi, self) for name, label, unit, lo, hi in an.PROPS}
+        self.keying: dict = {}  # name -> (stopwatch, previous, key, next) beside the plain number fields of shapes and layers
 
         transform = Section("Transform")
         for name in ("anchor_x", "anchor_y", "x", "y", "scale", "rotation", "opacity"):
@@ -214,6 +217,7 @@ class EffectControls(QWidget):
         column.addWidget(self.layer_section)
 
         self._build_shape(column)
+        self._build_text(column)
         self._build_masks(column)
         self._build_layer_controls(column)
         self._build_expressions(column)
@@ -251,6 +255,46 @@ class EffectControls(QWidget):
         session.player.time_changed.connect(self.refresh)
         self.refresh()
 
+    # --- animating the settings of shapes, text and layers ---------------------------------------------------------
+
+    def _add_keying(self, name: str, line: QWidget) -> None:
+        """Stopwatch, previous / next keyframe and a key button at the end of a row that has a plain number field."""
+        watch = _PropRow._tool("\u25c7", "Animate: add a keyframe at the playhead")
+        prev = _PropRow._tool("\u25c0", "Previous keyframe")
+        key = _PropRow._tool("\u25c7", "Add or remove a keyframe at the playhead")
+        nxt = _PropRow._tool("\u25b6", "Next keyframe")
+        for b in (watch, prev, key, nxt):
+            line.layout().addWidget(b)
+        watch.clicked.connect(lambda: self.edit(lambda prop, t: an.toggle_animated(prop, t), name))
+        key.clicked.connect(lambda: self.edit(lambda prop, t: an.toggle_key(prop, t), name))
+        prev.clicked.connect(lambda: self.jump(name, -1))
+        nxt.clicked.connect(lambda: self.jump(name, 1))
+        self.keying[name] = (watch, prev, key, nxt)
+
+    def _refresh_keying(self, clip) -> None:
+        local = self._local()
+        for name, (watch, prev, key, nxt) in self.keying.items():
+            prop = an.get_prop(clip, name)
+            animated = bool(prop.keys)
+            watch.setText("\u25c6" if animated else "\u25c7")
+            key.setText("\u25c6" if an.key_at(prop, local) else "\u25c7")
+            for b in (prev, key, nxt):
+                b.setVisible(animated)
+            prev.setEnabled(an.neighbour_key(prop, local, -1) is not None)
+            nxt.setEnabled(an.neighbour_key(prop, local, 1) is not None)
+
+    def _animated(self, clip, name: str) -> float:
+        """The setting `name` of the clip at the playhead (animated or not)."""
+        return float(an.value_at(an.get_prop(clip, name), self._local(clip)))
+
+    def _build_text(self, column: QVBoxLayout) -> None:
+        self.text_section = Section("Text look \u00b7 animate")
+        for name in ("text_size", "text_spacing", "text_stroke", "text_skew", "text_glow"):
+            self.text_section.body.addWidget(self.rows[name])
+        self.text_section.body.addWidget(muted("Size, spacing, outline, skew and glow of the letters can be keyframed. "
+                                               "Colors and the rest are in the Text tab.", wrap=True))
+        column.addWidget(self.text_section)
+
     # --- shape layers ------------------------------------------------------------------------------------------
 
     def _build_shape(self, column: QVBoxLayout) -> None:
@@ -264,19 +308,22 @@ class EffectControls(QWidget):
         self.shape_section.row("Shape", self.shape_kind)
         self.shape_w = NumberField(1, 8000, 400, 0, " px", slider=False)
         self.shape_w.valueChanged.connect(lambda v: self._set_attr("sh_w", float(v), "sh_w"))
-        self.shape_section.row("Width", self.shape_w, False)
+        self._add_keying("sh_w", self.shape_section.row("Width", self.shape_w, False))
         self.shape_h = NumberField(0, 8000, 300, 0, " px", slider=False)
         self.shape_h.valueChanged.connect(lambda v: self._set_attr("sh_h", float(v), "sh_h"))
         self.shape_h_row = self.shape_section.row("Height", self.shape_h, False)
+        self._add_keying("sh_h", self.shape_h_row)
         self.shape_radius = NumberField(0, 2000, 0, 0, " px", slider=False)
         self.shape_radius.valueChanged.connect(lambda v: self._set_attr("sh_radius", float(v), "sh_radius"))
         self.shape_radius_row = self.shape_section.row("Corner radius", self.shape_radius, False)
+        self._add_keying("sh_radius", self.shape_radius_row)
         self.shape_sides = NumberField(3, 24, 5, 0, "", slider=False)
         self.shape_sides.valueChanged.connect(lambda v: self._set_attr("sh_sides", int(v), "sh_sides"))
         self.shape_sides_row = self.shape_section.row("Points", self.shape_sides, False)
         self.shape_inner = NumberField(5, 95, 45, 0, " %")
         self.shape_inner.valueChanged.connect(lambda v: self._set_attr("sh_inner", float(v), "sh_inner"))
         self.shape_inner_row = self.shape_section.row("Inner radius", self.shape_inner)
+        self._add_keying("sh_inner", self.shape_inner_row)
         self.shape_fill = QCheckBox("Fill")
         self.shape_fill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.shape_fill.toggled.connect(lambda on: self._set_attr("sh_fill", bool(on)))
@@ -286,7 +333,7 @@ class EffectControls(QWidget):
         self.shape_section.row("Stroke color", self.stroke_button, False)
         self.stroke_width = NumberField(0, 400, 0, 1, " px")
         self.stroke_width.valueChanged.connect(lambda v: self._set_attr("sh_stroke_w", float(v), "sh_stroke_w"))
-        self.shape_section.row("Stroke width", self.stroke_width)
+        self._add_keying("sh_stroke_w", self.shape_section.row("Stroke width", self.stroke_width))
         self.shape_cap = QComboBox()
         self.shape_cap.addItem("Flat ends", "flat")
         self.shape_cap.addItem("Round ends", "round")
@@ -304,19 +351,19 @@ class EffectControls(QWidget):
             return
         kind = clip.sh_kind
         self.shape_kind.setCurrentIndex(max(0, self.shape_kind.findData(kind)))
-        self.shape_w.setValue(clip.sh_w)
-        self.shape_h.setValue(clip.sh_h)
+        self.shape_w.setValue(self._animated(clip, "sh_w"))
+        self.shape_h.setValue(self._animated(clip, "sh_h"))
         self.shape_h_row.setVisible(kind != "line")
-        self.shape_radius.setValue(clip.sh_radius)
+        self.shape_radius.setValue(self._animated(clip, "sh_radius"))
         self.shape_radius_row.setVisible(kind == "rect")
         self.shape_sides.setValue(clip.sh_sides)
         self.shape_sides_row.setVisible(kind in ("polygon", "star"))
-        self.shape_inner.setValue(clip.sh_inner)
+        self.shape_inner.setValue(self._animated(clip, "sh_inner"))
         self.shape_inner_row.setVisible(kind == "star")
         self.shape_fill.setChecked(clip.sh_fill)
         self.shape_fill_row.setVisible(kind != "line")
         self.stroke_button.setColor(clip.sh_stroke)
-        self.stroke_width.setValue(clip.sh_stroke_w)
+        self.stroke_width.setValue(self._animated(clip, "sh_stroke_w"))
         self.shape_cap.setCurrentIndex(max(0, self.shape_cap.findData(clip.sh_cap)))
 
     # --- masks ----------------------------------------------------------------------------------------------------------
@@ -526,6 +573,7 @@ class EffectControls(QWidget):
         self.blur_field.setToolTip("Motion blur: the shutter angle. 0 = off, 180 = the usual film look, 360 = a full frame")
         self.blur_field.valueChanged.connect(lambda v: self._set_attr("motion_blur", float(v), "motion_blur"))
         self.blur_row = self.controls_section.row("Motion blur", self.blur_field)
+        self._add_keying("motion_blur", self.blur_row)
         self.matte_box = QComboBox()
         for key, label in (("none", "No matte"), ("alpha", "Alpha matte"), ("alpha_inv", "Inverted alpha matte"),
                            ("luma", "Luma matte"), ("luma_inv", "Inverted luma matte")):
@@ -566,7 +614,7 @@ class EffectControls(QWidget):
                 combo.setCurrentIndex(max(0, combo.findData(current)))
                 combo.blockSignals(False)
         self.matte_box.setCurrentIndex(max(0, self.matte_box.findData(clip.matte)))
-        self.blur_field.setValue(clip.motion_blur)
+        self.blur_field.setValue(self._animated(clip, "motion_blur"))
         drawn = visual and clip.type != "adjust"
         self.blur_row.setVisible(drawn)
         self.matte_row.setVisible(drawn)
@@ -720,6 +768,10 @@ class EffectControls(QWidget):
             return clip.type == "solid" or (clip.type == "shape" and attr == "color")
         if attr.startswith("sh_"):
             return clip.type == "shape"
+        if attr.startswith("text_"):
+            return clip.type == "text"
+        if attr == "motion_blur":
+            return visual
         if attr in ("volume", "fade_in", "fade_out", "gain"):
             return sounds
         if attr in ("speed", "time_map"):
@@ -777,6 +829,7 @@ class EffectControls(QWidget):
         self.angle_row.setVisible(solids and clip.gradient == "linear")
         self.color2_row.setVisible(solids and clip.gradient != "none")
         self._refresh_shape(clip, clips)
+        self.text_section.setVisible(all(c.type == "text" for c in clips))
         self.audio_section.setVisible(sounds)
         self.cutout.setVisible(self.cutout.applies())
         if self.cutout.isVisibleTo(self):
@@ -798,8 +851,9 @@ class EffectControls(QWidget):
         self._loading = False
 
         local = self._local()
+        self._refresh_keying(clip)
         for name, row in self.rows.items():
-            prop = getattr(clip.transform, name)
+            prop = an.get_prop(clip, name)
             animated = bool(prop.keys)
             if abs(row.spin.value() - an.value_at(prop, local)) > 1e-9:  # (an unchanged value must not reformat the text being typed)
                 row.spin.blockSignals(True)
@@ -825,7 +879,7 @@ class EffectControls(QWidget):
         if clip is None:
             return
         for target in self._targets(name):
-            change(getattr(target.transform, name), self._local(target))
+            an.edit_prop(target, name, change, self._local(target))
             if name == "speed":
                 ops.clamp_to_source(self.session.project, target)  # a faster clip must not run past the end of its file
             elif name == "time_map":
@@ -839,7 +893,7 @@ class EffectControls(QWidget):
         clip = self.session.selected_clip
         if clip is None:
             return
-        key = an.neighbour_key(getattr(clip.transform, name), self._local(), direction)
+        key = an.neighbour_key(an.get_prop(clip, name), self._local(), direction)
         if key is not None:
             self.session.player.seek(clip.start + key.time)
 
@@ -849,7 +903,10 @@ class EffectControls(QWidget):
             return
         changed = False
         for target in self._targets(attr):
-            if getattr(target, attr) != value:
+            if attr in an.CLIP_ATTRS and getattr(target.transform, attr).keys:  # animated: the change becomes a keyframe
+                an.edit_prop(target, attr, lambda prop, t: an.set_value(prop, t, float(value)), self._local(target))
+                changed = True
+            elif getattr(target, attr) != value:
                 setattr(target, attr, value)
                 changed = True
         if changed:

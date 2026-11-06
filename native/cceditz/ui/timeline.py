@@ -17,7 +17,7 @@ from .. import fxlooks, remap, shapes
 from ..waveform import CACHE as WAVEFORMS, PEAKS_PER_SECOND
 import numpy as np
 from ..frames import snap_to_frame, timecode
-from ..model import Clip
+from ..model import Clip, Key
 from ..session import Session
 from . import theme
 from .. import stills
@@ -41,7 +41,7 @@ WORK_COLOR = QColor(76, 201, 255)
 
 @dataclass
 class _Drag:
-    kind: str  # scrub | move | trim_start | trim_end | key | band
+    kind: str  # scrub | move | trim_start | trim_end | key | band | keyband
     clip: Clip | None = None
     y0: float = 0.0
     lane0: int = 0
@@ -78,6 +78,8 @@ class TimelineCanvas(QWidget):
         self._drag: _Drag | None = None
         self.clipboard: list[Clip] = []   # copied clips (Ctrl+C), pasted at the playhead with Ctrl+V
         self.effects_clipboard: Clip | None = None
+        self.key_clipboard: list = []  # copied keyframes: (property label, time after the first key, value, ease)
+        self.key_clipboard_active = False  # True after copying keyframes, False after copying clips
 
         self.setMinimumHeight(RULER_H + 5 * (LANE_H + GAP) + 24)
         self.setMouseTracking(True)
@@ -118,16 +120,42 @@ class TimelineCanvas(QWidget):
     def _lanes_top(self) -> float:
         return RULER_H + 4 - self.scroll_y
 
+    def _key_lane(self) -> int:
+        """The lane of the selected clip, under which its keyframe rows are shown (-1: no rows)."""
+        clip = self.session.selected_clip
+        if clip is None or not self._animated_rows():
+            return -1
+        if self._drag is not None and self._drag.kind in ("move", "trim_start", "trim_end"):
+            return self._drag.lane0  # (while the clip is dragged to another lane, the lanes must not shift under the pointer)
+        return self.project.lane_of(clip.id)
+
+    def _key_h(self) -> float:
+        """Height of the keyframe block (like the property rows under a layer in After Effects); 0 when there is none."""
+        rows = len(self._animated_rows())
+        return rows * KEY_ROW_H + 8 if rows and self._key_lane() >= 0 else 0.0
+
     def lane_top(self, lane: int) -> float:
-        return self._lanes_top() + lane * (LANE_H + GAP)
+        extra = self._key_h() if lane > self._key_lane() >= 0 else 0.0
+        return self._lanes_top() + lane * (LANE_H + GAP) + extra
+
+    def _lane_pos(self, y: float) -> tuple[int, float]:
+        """(lane, offset inside the lane's slot) for a y position; the keyframe block counts as part of its lane's slot."""
+        y -= self._lanes_top()
+        key_lane, key_h = self._key_lane(), self._key_h()
+        if key_lane >= 0 and key_h:
+            block_top = (key_lane + 1) * (LANE_H + GAP)
+            if y >= block_top + key_h:
+                y -= key_h
+            elif y >= block_top:
+                return key_lane, LANE_H + GAP  # inside the block: not on a clip
+        return int(y // (LANE_H + GAP)), y % (LANE_H + GAP)
 
     def lane_at(self, y: float) -> int:
-        lane = int((y - self._lanes_top()) // (LANE_H + GAP))
+        lane = self._lane_pos(y)[0]
         return min(len(self.project.tracks) - 1, max(0, lane))
 
     def _content_h(self) -> float:
-        rows = len(self._animated_rows())
-        return len(self.project.tracks) * (LANE_H + GAP) + (rows * KEY_ROW_H + 14 if rows else 0) + 8
+        return len(self.project.tracks) * (LANE_H + GAP) + self._key_h() + 8
 
     def clamp_scroll_y(self) -> None:
         room = self.height() - RULER_H - 4
@@ -137,13 +165,13 @@ class TimelineCanvas(QWidget):
         return SNAP_PX / self.pps
 
     def _keys_top(self) -> float:
-        return self.lane_top(len(self.project.tracks)) + 6
+        return self.lane_top(max(0, self._key_lane())) + LANE_H + 4
 
     # --- looking up what is under the mouse --------------------------------------------------------
 
     def _clip_at(self, x: float, y: float) -> tuple[Clip, str] | None:
-        lane = int((y - self._lanes_top()) // (LANE_H + GAP))
-        if not 0 <= lane < len(self.project.tracks) or (y - self._lanes_top()) % (LANE_H + GAP) > LANE_H:
+        lane, offset = self._lane_pos(y)
+        if not 0 <= lane < len(self.project.tracks) or offset > LANE_H:
             return None
         for clip in reversed(self.project.tracks[lane].clips):
             x0, x1 = self.x_of(clip.start), self.x_of(clip.end)
@@ -159,12 +187,7 @@ class TimelineCanvas(QWidget):
         clip = self.session.selected_clip
         if clip is None or not self.show_keys:
             return []
-        rows = []
-        for name, label, *_ in an.PROPS:
-            prop = getattr(clip.transform, name)
-            if prop.keys:
-                rows.append((label, prop))
-        return rows
+        return [(ref.label, ref.prop) for ref in an.clip_refs(clip)]  # transform, effects and masks
 
     def _key_at(self, x: float, y: float):
         clip = self.session.selected_clip
@@ -189,7 +212,7 @@ class TimelineCanvas(QWidget):
             p.fillRect(QRectF(0, self.lane_top(lane), w, LANE_H), QColor(255, 255, 255, 26) if ghost else QColor(theme.LANE if lane % 2 == 0 else theme.LANE_ALT))
         zero = self.x_of(0)
         if zero > 0:  # the area before second 0 is darker
-            p.fillRect(QRectF(0, self._lanes_top(), zero, len(self.project.tracks) * (LANE_H + GAP)), QColor(0, 0, 0, 90))
+            p.fillRect(QRectF(0, self._lanes_top(), zero, self._content_h() - 8), QColor(0, 0, 0, 90))
 
         self._paint_beats(p)
         self._paint_markers_and_work_area(p)
@@ -254,6 +277,20 @@ class TimelineCanvas(QWidget):
             p.drawRoundedRect(QRectF(12, y + LANE_H / 2 - 8, 3, 16), 1.5, 1.5)
             p.setPen(QColor(theme.MUTED))
             p.drawText(QRectF(23, y, GUTTER - 26, LANE_H), Qt.AlignmentFlag.AlignVCenter, name)
+        rows = self._animated_rows()
+        if rows and self._key_lane() >= 0:  # the property names of the selected clip, under its lane
+            top = self._keys_top()
+            p.fillRect(QRectF(0, top - 4, GUTTER, self._key_h()), QColor(theme.RAISED))
+            small = p.font()
+            small.setPixelSize(11)
+            p.setFont(small)
+            metrics = QFontMetrics(small)
+            for row, (label, _) in enumerate(rows):
+                cy = top + row * KEY_ROW_H + KEY_ROW_H / 2
+                p.setPen(QColor(theme.MUTED))
+                p.drawText(QPointF(16, cy + 4), metrics.elidedText(label, Qt.TextElideMode.ElideMiddle, GUTTER - 22))
+            font.setPixelSize(12)
+            p.setFont(font)
 
     def _paint_beats(self, p: QPainter) -> None:
         """A faint line through all lanes at every beat of the music (analyzed in the Beats tab)."""
@@ -366,13 +403,13 @@ class TimelineCanvas(QWidget):
         if clip is None or not rows:
             return
         top = self._keys_top()
+        p.fillRect(QRectF(GUTTER, top - 4, self.width(), self._key_h()), QColor(theme.RAISED))
         p.setPen(QPen(QColor(theme.LINE), 1))
-        p.drawLine(QPointF(0, top - 3), QPointF(self.width(), top - 3))
+        p.drawLine(QPointF(0, top - 4), QPointF(self.width(), top - 4))
+        p.drawLine(QPointF(0, top - 4 + self._key_h()), QPointF(self.width(), top - 4 + self._key_h()))
         for row, (label, prop) in enumerate(rows):
             cy = top + row * KEY_ROW_H + KEY_ROW_H / 2
             p.fillRect(QRectF(self.x_of(clip.start), cy - KEY_ROW_H / 2 + 3, clip.duration * self.pps, KEY_ROW_H - 6), QColor(255, 255, 255, 14))
-            p.setPen(QColor(theme.MUTED))
-            p.drawText(QPointF(8, cy + 4), label)
             for key in prop.keys:
                 self._paint_key(p, self.x_of(clip.start + key.time), cy, key.ease, key.id in self.selected_keys)
 
@@ -508,6 +545,15 @@ class TimelineCanvas(QWidget):
             return
 
         additive = bool(e.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
+        rows = self._animated_rows()
+        if rows and self._keys_top() - 3 <= y < self._keys_top() + len(rows) * KEY_ROW_H:  # between keyframes:
+            base = set(self.selected_keys) if additive else set()                              # a rectangle selects keyframes
+            if not additive:
+                self.selected_keys = set()
+                self.keys_selected.emit(0)
+            self._drag = _Drag("keyband", x0=x, y0=y, base=base)
+            self.update()
+            return
         hit = self._clip_at(x, y)
         if hit is None:  # empty space: draw a selection rectangle
             base = self.session.selected_ids if additive else []
@@ -547,6 +593,9 @@ class TimelineCanvas(QWidget):
         if drag.kind == "band":
             self._band(drag, x, y)
             return
+        if drag.kind == "keyband":
+            self._key_band(drag, x, y)
+            return
         if abs(x - drag.x0) > 3 or abs(y - drag.y0) > 3:
             drag.moved = True
         dx = (x - drag.x0) / self.pps
@@ -568,7 +617,7 @@ class TimelineCanvas(QWidget):
         self.band = None
         if drag is not None and drag.kind == "move" and len(drag.group) > 1 and not drag.moved:
             self.session.select(drag.pressed)  # a click on one of several selected clips selects just that one
-        elif drag is not None and drag.kind not in ("scrub", "band"):
+        elif drag is not None and drag.kind not in ("scrub", "band", "keyband"):
             self.session.commit()
         elif drag is not None and drag.kind == "move" and drag.moved:
             self.session.commit()
@@ -625,6 +674,81 @@ class TimelineCanvas(QWidget):
         self.session.select_many([*d.base, *[h for h in hits if h not in d.base]])
         self.update()
 
+    def _key_band(self, d: _Drag, x: float, y: float) -> None:
+        """A rectangle over the keyframe rows: selects the keyframes inside it."""
+        clip = self.session.selected_clip
+        if clip is None:
+            return
+        self.band = QRectF(min(x, d.x0), min(y, d.y0), abs(x - d.x0), abs(y - d.y0))
+        chosen = set(d.base)
+        for row, (_, prop) in enumerate(self._animated_rows()):
+            cy = self._keys_top() + row * KEY_ROW_H + KEY_ROW_H / 2
+            for key in prop.keys:
+                if self.band.contains(QPointF(self.x_of(clip.start + key.time), cy)):
+                    chosen.add(key.id)
+        if chosen != self.selected_keys:
+            self.selected_keys = chosen
+            self.keys_selected.emit(len(chosen))
+        self.update()
+
+    def nudge_keys(self, frames: int) -> None:
+        """Moves the selected keyframes by whole frames (Alt+arrows)."""
+        clip = self.session.selected_clip
+        if clip is None or not self.selected_keys:
+            return
+        keys = [k for _, k in an.clip_all_keys(clip) if k.id in self.selected_keys]
+        if not keys:
+            return
+        step = frames / self.project.fps
+        delta = min(clip.duration - max(k.time for k in keys), max(-min(k.time for k in keys), step))
+        for key in keys:
+            key.time += delta
+        an.clip_sort_keys(clip)
+        self.session.commit()
+
+    def copy_keys(self) -> bool:
+        """Copies the selected keyframes (with their easing); Ctrl+V then pastes them at the playhead onto the same properties."""
+        clip = self.session.selected_clip
+        if clip is None or not self.selected_keys:
+            return False
+        picked = [(ref.label, k) for ref in an.clip_refs(clip) for k in ref.prop.keys if k.id in self.selected_keys]
+        if not picked:
+            return False
+        first = min(k.time for _, k in picked)
+        self.key_clipboard = [(label, k.time - first, k.value, k.ease) for label, k in picked]
+        self.key_clipboard_active = True
+        return True
+
+    def paste_keys(self) -> bool:
+        clip = self.session.selected_clip
+        if clip is None or not self.key_clipboard:
+            return False
+        local = min(max(self.playhead - clip.start, 0.0), clip.duration)
+        refs = {ref.label: ref for ref in an.clip_refs(clip, animated_only=False)}
+        pasted = set()
+        for label, dt, value, ease in self.key_clipboard:
+            ref = refs.get(label)
+            if ref is None or local + dt > clip.duration + 1e-9:
+                continue
+            existing = an.key_at(ref.prop, local + dt)
+            if existing is not None:
+                existing.value, existing.ease = value, ease
+                pasted.add(existing.id)
+            else:
+                key = Key(local + dt, value, ease)
+                ref.prop.keys.append(key)
+                pasted.add(key.id)
+        if not pasted:
+            return False
+        for ref in refs.values():
+            ref.prop.keys.sort(key=lambda k: k.time)
+            if any(k.id in pasted for k in ref.prop.keys):
+                ref.commit()
+        self.selected_keys = pasted
+        self.keys_selected.emit(len(pasted))
+        self.session.commit()
+        return True
+
     def _trim_end(self, d: _Drag, dx: float) -> None:
         project, clip = self.project, d.clip
         _, next_start = ops.neighbours(project, clip)
@@ -650,7 +774,7 @@ class TimelineCanvas(QWidget):
             room = d.source_in / rate if rate > 1e-9 else float("inf")
             start = max(start, d.start - room)  # cannot start before the file does
         start = self._frame(start)
-        an.shift_keys(clip.transform, d.prev_start - start)  # keyframes stay on the same picture content
+        an.clip_shift(clip, d.prev_start - start)  # keyframes stay on the same picture content
         d.prev_start = start
         clip.start = start
         clip.duration = end_sec - start
@@ -671,7 +795,7 @@ class TimelineCanvas(QWidget):
         elif key.id not in self.selected_keys:
             self.selected_keys = {key.id}
         self.keys_selected.emit(len(self.selected_keys))
-        moving = [(k, k.time) for _, k in an.all_keys(clip.transform) if k.id in self.selected_keys]
+        moving = [(k, k.time) for _, k in an.clip_all_keys(clip) if k.id in self.selected_keys]
         if moving:
             times = [t for _, t in moving]
             self._drag = _Drag("key", clip, x0=x, moving=moving, first=min(times), last=max(times))
@@ -682,8 +806,7 @@ class TimelineCanvas(QWidget):
         delta = min(d.clip.duration - d.last, max(-d.first, self._frame(dx)))
         for key, original in d.moving:
             key.time = original + delta
-        for prop in d.clip.transform.props():
-            prop.keys.sort(key=lambda k: k.time)
+        an.clip_sort_keys(d.clip)
 
     # --- commands (also used by the toolbar) -------------------------------------------------------------------------------
 
@@ -769,12 +892,17 @@ class TimelineCanvas(QWidget):
         self.session.commit()
 
     def copy_selected(self) -> None:
+        if self.copy_keys():  # keyframes are selected: they are what Ctrl+C copies
+            return
         ids = self.session.selected_ids
         if ids:
+            self.key_clipboard_active = False
             self.clipboard = ops.copy_clips(self.project, ids)
             self.effects_clipboard = copy.deepcopy(self.session.selected_clip) if self.session.selected_clip else None
 
     def paste(self, at: float | None = None) -> None:
+        if at is None and self.key_clipboard_active and self.paste_keys():
+            return
         pasted = ops.paste_clips(self.project, self.clipboard, self.playhead if at is None else at)
         if pasted:
             self.session.select_many([c.id for c in pasted])
@@ -838,7 +966,7 @@ class TimelineCanvas(QWidget):
         if clip is None:
             return
         if self.selected_keys:
-            an.remove_keys(clip.transform, self.selected_keys, self.playhead - clip.start)
+            an.clip_remove_keys(clip, self.selected_keys, self.playhead - clip.start)
             self.selected_keys.clear()
             self.keys_selected.emit(0)
         else:
@@ -853,10 +981,10 @@ class TimelineCanvas(QWidget):
         clip = self.session.selected_clip
         if clip is None or not self.selected_keys:
             return
-        keys = [k for _, k in an.all_keys(clip.transform) if k.id in self.selected_keys]
+        keys = [k for _, k in an.clip_all_keys(clip) if k.id in self.selected_keys]
         if kind is None:
             kind = "linear" if all(k.ease == "ease" for k in keys) else "ease"
-        an.set_ease(clip.transform, self.selected_keys, kind)
+        an.clip_set_ease(clip, self.selected_keys, kind)
         self.session.commit()
 
     def jump_to_key(self, direction: int) -> None:
@@ -864,7 +992,7 @@ class TimelineCanvas(QWidget):
         if clip is None:
             return
         half = 0.5 / self.project.fps
-        times = [clip.start + t for t in an.key_times(clip.transform)]
+        times = [clip.start + t for t in an.clip_key_times(clip)]
         target = next((t for t in (reversed(times) if direction < 0 else times)
                        if (t < self.playhead - half if direction < 0 else t > self.playhead + half)), None)
         if target is not None:
@@ -885,6 +1013,16 @@ class TimelineCanvas(QWidget):
             return
         if e.modifiers() == Qt.KeyboardModifier.ShiftModifier and key == Qt.Key.Key_B:
             self.set_work_area(None)
+            return
+        if key == Qt.Key.Key_F9 and e.modifiers() == Qt.KeyboardModifier.ShiftModifier:
+            self.set_ease("ease_in")
+            return
+        if key == Qt.Key.Key_F9 and e.modifiers() == (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+            self.set_ease("ease_out")
+            return
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right) and e.modifiers() & Qt.KeyboardModifier.AltModifier and self.selected_keys:
+            frames = (10 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1) * (1 if key == Qt.Key.Key_Right else -1)
+            self.nudge_keys(frames)
             return
         if e.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
             return super().keyPressEvent(e)
@@ -1119,7 +1257,7 @@ class TimelinePanel(QWidget):
         clip = self.session.selected_clip
         current = "ease"
         if clip is not None:
-            chosen = [k for _, k in an.all_keys(clip.transform) if k.id in self.canvas.selected_keys]
+            chosen = [k for _, k in an.clip_all_keys(clip) if k.id in self.canvas.selected_keys]
             current = chosen[0].ease if chosen else "ease"
         spec = CurveEditor.ask(self, current)
         if spec:

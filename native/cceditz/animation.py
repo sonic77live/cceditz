@@ -26,7 +26,26 @@ PROPS: list[tuple[str, str, str, float, float]] = [
     ("gain", "Level", "%", 0, 400),
     ("speed", "Speed", "%", 0, 1600),
     ("time_map", "Time remap", "s", 0, 36000),
+    ("sh_w", "Shape width", "px", 1, 8000),
+    ("sh_h", "Shape height", "px", 0, 8000),
+    ("sh_radius", "Corner radius", "px", 0, 2000),
+    ("sh_inner", "Inner radius", "%", 5, 95),
+    ("sh_stroke_w", "Stroke width", "px", 0, 400),
+    ("motion_blur", "Motion blur", "\u00b0", 0, 720),
+    ("text_size", "Text size", "px", 1, 2000),
+    ("text_spacing", "Letter spacing", "px", -500, 1000),
+    ("text_stroke", "Text outline", "px", 0, 200),
+    ("text_skew", "Text skew", "\u00b0", -60, 60),
+    ("text_glow", "Text glow", "px", 0, 300),
 ]
+
+# Animatable settings that live on the clip (or its text style) instead of in the transform: name -> (owner, attribute).
+CLIP_ATTRS: dict[str, tuple[str, str]] = {
+    "sh_w": ("clip", "sh_w"), "sh_h": ("clip", "sh_h"), "sh_radius": ("clip", "sh_radius"), "sh_inner": ("clip", "sh_inner"),
+    "sh_stroke_w": ("clip", "sh_stroke_w"), "motion_blur": ("clip", "motion_blur"),
+    "text_size": ("style", "size"), "text_spacing": ("style", "letter_spacing"), "text_stroke": ("style", "stroke_width"),
+    "text_skew": ("style", "skew"), "text_glow": ("style", "glow_radius"),
+}
 
 
 # How a value moves from one key to the next. "bezier:x1,y1,x2,y2" is a custom curve like CSS cubic-bezier (the graph editor of
@@ -288,3 +307,212 @@ def split_keys(left: Transform, right: Transform, cut: float) -> None:
         r.keys = [Key(0.0, value)] + [
             Key(k.time - cut, k.value, k.ease, new_id()) for k in r.keys if k.time > cut + SAME_KEY
         ]
+
+
+# --- animated clip settings (shape size, text look, motion blur) ---------------------------------------------------------------
+
+
+def base_value(clip, name: str) -> float:
+    owner, attr = CLIP_ATTRS[name]
+    return float(getattr(clip if owner == "clip" else clip.style, attr))
+
+
+def set_base(clip, name: str, value: float) -> None:
+    owner, attr = CLIP_ATTRS[name]
+    setattr(clip if owner == "clip" else clip.style, attr, value)
+
+
+def get_prop(clip, name: str) -> Prop:
+    """The property `name` of a clip as a Prop. For the settings in CLIP_ATTRS this is a view: the clip's own setting as the
+    value, the keys shared with the transform."""
+    prop = getattr(clip.transform, name)
+    if name not in CLIP_ATTRS:
+        return prop
+    return Prop(base_value(clip, name), prop.keys, prop.wiggle_amp, prop.wiggle_freq, prop.loop, prop.seed)
+
+
+def edit_prop(clip, name: str, change, t: float) -> None:
+    """Runs `change(prop, t)` on a property of the clip and stores the result (also for the CLIP_ATTRS settings)."""
+    if name not in CLIP_ATTRS:
+        change(getattr(clip.transform, name), t)
+        return
+    view = get_prop(clip, name)
+    change(view, t)
+    getattr(clip.transform, name).keys = view.keys
+    set_base(clip, name, view.value)
+
+
+def _store_view(clip, name: str, view: Prop) -> None:
+    getattr(clip.transform, name).keys = view.keys
+    set_base(clip, name, view.value)
+
+
+def resolve(clip, local: float):
+    """The clip with its animated settings (CLIP_ATTRS) set to their values `local` seconds into the clip."""
+    animated = [n for n in CLIP_ATTRS if getattr(clip.transform, n).keys]
+    if not animated:
+        return clip
+    from dataclasses import replace
+
+    changes, style = {}, {}
+    for name in animated:
+        value = value_at(get_prop(clip, name), local)
+        owner, attr = CLIP_ATTRS[name]
+        (changes if owner == "clip" else style)[attr] = value
+    if style:
+        changes["style"] = replace(clip.style, **style)
+    return replace(clip, **changes)
+
+
+# --- colors ----------------------------------------------------------------------------------------------------------------------
+
+
+def pack_color(color: str) -> int:
+    text = (color or "#000000").lstrip("#")
+    try:
+        return int(text[:6].ljust(6, "0"), 16)
+    except ValueError:
+        return 0
+
+
+def unpack_color(value: float) -> str:
+    return "#%06x" % (max(0, min(0xFFFFFF, int(round(value)))))
+
+
+def color_at(keys: list[Key], t: float, default: str) -> str:
+    """An animated color: the keys hold the color as a number (see pack_color); every channel moves on its own."""
+    if not keys:
+        return default
+    channels = []
+    for shift in (16, 8, 0):
+        part = [Key(k.time, float((int(k.value) >> shift) & 255), k.ease, k.id) for k in keys]
+        channels.append(max(0, min(255, round(value_at(Prop(0.0, part), t)))))
+    return "#%02x%02x%02x" % tuple(channels)
+
+
+# --- every animated property of a clip: transform, effects, masks -----------------------------------------------------------------
+
+
+class PropRef:
+    """One animatable number of a clip, wherever it lives. `prop` shares its key list with the owner; `commit()` writes the
+    value and the keys back to the owner (needed for effects, which keep them in separate fields)."""
+
+    def __init__(self, label: str, prop: Prop, commit=None, color: bool = False, group: str = "") -> None:
+        self.label, self.prop, self.color, self.group = label, prop, color, group
+        self._commit = commit
+
+    def commit(self) -> None:
+        if self._commit is not None:
+            self._commit()
+
+
+def clip_refs(clip, animated_only: bool = True) -> list[PropRef]:
+    """The properties of a clip in the order of the key rows of the timeline: transform, effects (amount, then parameters), masks."""
+    from . import effects as fx
+    from .model import MASK_PROPS
+
+    refs: list[PropRef] = []
+    for name, label, *_ in PROPS:
+        prop = get_prop(clip, name)  # (a view for the CLIP_ATTRS settings: their own value, the keys of the transform)
+        if animated_only and not prop.keys:
+            continue
+        refs.append(PropRef(label, prop, (lambda n=name, p=prop: _store_view(clip, n, p)) if name in CLIP_ATTRS else None, group="Clip"))
+    for effect in clip.effects:
+        if effect.type not in fx.SPECS:
+            continue
+        spec = fx.SPECS[effect.type]
+        if effect.keys or not animated_only:
+            amount = Prop(effect.amount, effect.keys)
+
+            def commit_amount(e=effect, p=amount) -> None:
+                e.amount, e.keys = p.value, p.keys
+
+            refs.append(PropRef(f"{effect.type} · Amount", amount, commit_amount, group=effect.type))
+        for param in spec.params:
+            if param.kind == "choice":
+                continue
+            keys = effect.pkeys.get(param.name, [])
+            if animated_only and not keys:
+                continue
+            color = param.kind == "color"
+            current = effect.params.get(param.name, param.default)
+            prop = Prop(float(pack_color(str(current))) if color else float(current), keys)
+
+            def commit_param(e=effect, n=param.name, p=prop, c=color) -> None:
+                e.params[n] = unpack_color(p.value) if c else p.value
+                if p.keys:
+                    e.pkeys[n] = p.keys
+                else:
+                    e.pkeys.pop(n, None)
+
+            refs.append(PropRef(f"{effect.type} · {param.label}", prop, commit_param, color, effect.type))
+    for i, mask in enumerate(clip.masks):
+        for name in MASK_PROPS:
+            prop = getattr(mask, name)
+            if animated_only and not prop.keys:
+                continue
+            refs.append(PropRef(f"{mask.name or 'Mask ' + str(i + 1)} · {name.capitalize()}", prop, None, group="Masks"))
+    return refs
+
+
+def clip_all_keys(clip) -> list[tuple[Prop, Key]]:
+    return [(r.prop, k) for r in clip_refs(clip) for k in r.prop.keys]
+
+
+def clip_key_times(clip) -> list[float]:
+    return sorted({k.time for r in clip_refs(clip) for k in r.prop.keys})
+
+
+def clip_remove_keys(clip, ids: set[str], t: float) -> None:
+    """Deletes keys of any property. A property that loses its last key stops being animated and keeps its value at `t`."""
+    for ref in clip_refs(clip):
+        prop = ref.prop
+        if not any(k.id in ids for k in prop.keys):
+            continue
+        rest = [k for k in prop.keys if k.id not in ids]
+        if not rest:
+            prop.value = float(pack_color(color_at(prop.keys, t, "#000000"))) if ref.color else value_at(prop, t)
+        prop.keys[:] = rest
+        ref.commit()
+
+
+def clip_set_ease(clip, ids: set[str], ease: str) -> None:
+    for _, key in clip_all_keys(clip):
+        if key.id in ids:
+            key.ease = ease
+
+
+def clip_sort_keys(clip) -> None:
+    for ref in clip_refs(clip):
+        ref.prop.keys.sort(key=lambda k: k.time)
+
+
+def clip_shift(clip, delta: float) -> None:
+    """Moves all keys of the clip by `delta` seconds (used when its start is trimmed): they stay on the same picture content."""
+    shift_keys(clip.transform, delta)
+    for ref in clip_refs(clip):
+        if ref.group != "Clip":
+            for key in ref.prop.keys:
+                key.time += delta
+
+
+def _split_list(left: list[Key], right: list[Key], cut: float, value_of) -> tuple[list[Key], list[Key]]:
+    value = value_of(left, cut)
+    return ([k for k in left if k.time < cut - SAME_KEY] + [Key(cut, value)],
+            [Key(0.0, value)] + [Key(k.time - cut, k.value, k.ease, new_id()) for k in right if k.time > cut + SAME_KEY])
+
+
+def clip_split(left, right, cut: float) -> None:
+    """Cuts all animation of a clip at `cut` (see split_keys); `right` must be a copy of `left` made before the cut."""
+    split_keys(left.transform, right.transform, cut)
+    for a, b in zip(clip_refs(left), clip_refs(right)):
+        if a.group == "Clip" or not a.prop.keys:
+            continue
+        if a.color:
+            value_of = lambda ks, t: float(pack_color(color_at(ks, t, "#000000")))
+        else:
+            value_of = lambda ks, t: value_at(Prop(0.0, ks), t)
+        new_left, new_right = _split_list(list(a.prop.keys), list(b.prop.keys), cut, value_of)
+        a.prop.keys[:], b.prop.keys[:] = new_left, new_right
+        a.commit()
+        b.commit()

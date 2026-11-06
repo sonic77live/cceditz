@@ -8,7 +8,7 @@ import copy
 import numpy as np
 
 from . import remap
-from .animation import split_keys
+from .animation import clip_split
 from .frames import floor_to_frame, snap_to_frame
 from .model import Asset, Clip, Project, TextStyle, new_id
 
@@ -258,7 +258,7 @@ def split_clip(project: Project, clip: Clip, at: float) -> Clip | None:
     right.duration = clip.duration - cut
     if right.type == "media":
         right.source_in += float(remap.source_offset(clip, cut))  # (a speed change moves through the file faster or slower)
-    split_keys(clip.transform, right.transform, cut)
+    clip_split(clip, right, cut)
     clip.duration = cut
     track.clips.append(right)
     return right

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QButtonGroup, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QButtonGroup, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit,
                                QMessageBox, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ..export import CODECS, QUALITY, Exporter
@@ -312,6 +312,9 @@ class ExportDialog(QDialog):
                            ("ProRes", "ProRes 422 HQ \u00b7 a master for other editors (MOV)")):
             self.codec.addItem(hint, name)
         self.codec.currentIndexChanged.connect(self._codec_changed)
+        for combo in (self.resolution, self.codec):  # long entries must not make the dialog wider than it needs to be
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(14)
         self.quality = QComboBox()  # kept in step with the segments; not shown
         self.quality.addItems(QUALITY)
         self.quality.setCurrentText("Balanced")
@@ -411,6 +414,7 @@ class ExportDialog(QDialog):
         options.addLayout(_field("Quality", segments), 1)
 
         layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)  # as big as its content needs, also when it grows later
         layout.setContentsMargins(28, 28, 28, 28)
         layout.setSpacing(22)
         layout.addLayout(head)
@@ -421,6 +425,7 @@ class ExportDialog(QDialog):
         layout.addLayout(buttons)
         self.render_box.hide()
         self._path = ""
+        self.resize(680, max(layout.minimumSize().height(), layout.totalHeightForWidth(680)))  # the full size of its content
 
     def _start(self) -> None:
         project = self.session.project
