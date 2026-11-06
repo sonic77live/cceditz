@@ -179,9 +179,16 @@ class Project:
     tracks: list[Track] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        # The timeline always shows a fixed set of lanes.
-        while len(self.tracks) < LANES:
+        self.fit_lanes()
+
+    def fit_lanes(self) -> None:
+        """Unlimited lanes, like After Effects: always one empty lane below the last used one (and at least LANES)."""
+        used = max((i + 1 for i, t in enumerate(self.tracks) if t.clips), default=0)
+        want = max(LANES, used + 1)
+        while len(self.tracks) < want:
             self.tracks.append(Track())
+        while len(self.tracks) > want and not self.tracks[-1].clips:
+            self.tracks.pop()
 
     def asset(self, asset_id: str) -> Asset | None:
         return next((a for a in self.assets if a.id == asset_id), None)

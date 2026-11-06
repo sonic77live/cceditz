@@ -68,6 +68,7 @@ class TimelineCanvas(QWidget):
         self.show_keys = True     # the keyframe rows under the lanes
         self.band: QRectF | None = None  # the selection rectangle while it is drawn
         self.scroll_x = 0.0
+        self.scroll_y = 0.0       # lanes scroll vertically when there are more than fit
         self.ghost: tuple[int, float, float] | None = None  # (lane, start, duration) while dragging media over
         self.snap_line: float | None = None
         self.selected_keys: set[str] = set()
@@ -110,7 +111,7 @@ class TimelineCanvas(QWidget):
         return snap_to_frame(sec, self.project.fps)
 
     def _lanes_top(self) -> float:
-        return RULER_H + 4
+        return RULER_H + 4 - self.scroll_y
 
     def lane_top(self, lane: int) -> float:
         return self._lanes_top() + lane * (LANE_H + GAP)
@@ -118,6 +119,14 @@ class TimelineCanvas(QWidget):
     def lane_at(self, y: float) -> int:
         lane = int((y - self._lanes_top()) // (LANE_H + GAP))
         return min(len(self.project.tracks) - 1, max(0, lane))
+
+    def _content_h(self) -> float:
+        rows = len(self._animated_rows())
+        return len(self.project.tracks) * (LANE_H + GAP) + (rows * KEY_ROW_H + 14 if rows else 0) + 8
+
+    def clamp_scroll_y(self) -> None:
+        room = self.height() - RULER_H - 4
+        self.scroll_y = min(max(0.0, self._content_h() - room), max(0.0, self.scroll_y))
 
     def _tolerance(self) -> float:
         return SNAP_PX / self.pps
@@ -168,6 +177,7 @@ class TimelineCanvas(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w = self.width()
         p.fillRect(self.rect(), QColor(theme.SURFACE))
+        self.clamp_scroll_y()
 
         for lane in range(len(self.project.tracks)):
             ghost = self.ghost is not None and self.ghost[0] == lane
@@ -514,6 +524,7 @@ class TimelineCanvas(QWidget):
         clip.start = start
         self.snap_line = ops.touching(project, start, clip.duration, self.playhead, clip.id)
         ops.move_to_lane(project, clip, to)
+        project.fit_lanes()
 
     def _move_group(self, d: _Drag, dx: float, y: float) -> None:
         """Moves all selected clips by the same time and the same number of lanes."""
@@ -530,6 +541,7 @@ class TimelineCanvas(QWidget):
                 for clip, lane, start in placements:
                     clip.start = start
                     ops.move_to_lane(project, clip, lane)
+                project.fit_lanes()
                 self.snap_line = ops.touching(project, low + shift, high - low, self.playhead, ids)
                 return
 
@@ -727,6 +739,10 @@ class TimelineCanvas(QWidget):
         delta = e.angleDelta().y() or e.angleDelta().x()
         if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.set_zoom(self.pps * (1.15 if delta > 0 else 1 / 1.15), e.position().x())
+        elif e.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.scroll_y -= delta / 2
+            self.clamp_scroll_y()
+            self.update()
         else:
             limit = (self.project.duration() + 10) * self.pps
             self.scroll_x = min(limit, max(0.0, self.scroll_x - delta))
@@ -771,6 +787,7 @@ class TimelineCanvas(QWidget):
         lane, start, _ = self.ghost
         clip = ops.make_media_clip(self.project, asset, start)
         self.project.tracks[lane].clips.append(clip)
+        self.project.fit_lanes()
         self.ghost = self.snap_line = None
         self.session.select(clip.id)
         self.session.commit()

@@ -68,6 +68,7 @@ class Session(QObject):
 
     def commit(self, merge_key: str | None = None) -> None:
         """An edit is finished: save it, add it to the undo history and update everything."""
+        self.project.fit_lanes()
         storage.save_project(self.project)
         self.history.record(self.project, merge_key)
         self.player.invalidate()
