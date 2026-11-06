@@ -23,6 +23,20 @@ def signature(clip: Clip, asset: Asset) -> tuple:
     return (asset.path, round(first, 4), round(last, 3))
 
 
+def level_gain(clip: Clip, local: np.ndarray) -> np.ndarray | float:
+    """The clip's audio level (a multiplier) at the given times: 1.0 unless the Level property is keyframed or wiggled."""
+    from .animation import has_expression, value_at
+
+    prop = clip.transform.gain
+    if not prop.keys and not has_expression(prop):
+        return prop.value / 100.0
+    if len(local) == 0:
+        return np.ones(0, dtype=np.float32)
+    grid = np.unique(np.concatenate([np.arange(local[0], local[-1], 256 / 44100.0), [local[-1]]]))  # ~170 values a second
+    values = np.array([value_at(prop, float(t)) for t in grid], dtype=np.float32) / 100.0
+    return np.interp(local, grid, np.maximum(values, 0.0)).astype(np.float32)
+
+
 def fade_gain(clip: Clip, local: np.ndarray) -> np.ndarray:
     """Volume (0..1) at the given times (seconds from the clip's start) for the clip's fade in and fade out."""
     gain = np.ones(len(local), dtype=np.float32)

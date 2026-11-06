@@ -333,8 +333,27 @@ def add_text(project: Project, playhead: float, text: str = "TEXT", duration: fl
     if not options:
         return None
     _, lane, start = min(options)
-    clip = Clip(type="text", start=start, duration=duration, text=text, style=TextStyle(size=project.height / 9))
+    # a clean default (not Impact with a fat outline): pick a look in the Text tab for anything louder
+    style = TextStyle(font="Segoe UI", weight=600, size=project.height / 11, uppercase=False, stroke_width=0.0, shadow=False)
+    clip = Clip(type="text", start=start, duration=duration, text=text, style=style)
     project.tracks[lane].clips.append(clip)
+    return clip
+
+
+def add_shape(project: Project, playhead: float, kind: str = "rect", duration: float = 5.0) -> Clip | None:
+    """Adds a shape layer (rectangle, ellipse, line, polygon, star) at the playhead."""
+    clip = add_solid(project, playhead, duration)
+    if clip is None:
+        return None
+    clip.type, clip.sh_kind = "shape", kind
+    side = min(project.width, project.height)
+    clip.color = "#ffffff"
+    if kind == "line":
+        clip.sh_w, clip.sh_h, clip.sh_stroke_w, clip.sh_fill, clip.sh_cap = project.width * 0.5, 0.0, max(4.0, side / 90), False, "round"
+    elif kind == "rect":
+        clip.sh_w, clip.sh_h = project.width * 0.4, side * 0.3
+    else:
+        clip.sh_w = clip.sh_h = side * 0.35
     return clip
 
 
@@ -445,7 +464,7 @@ def paste_effects(source: Clip, targets: list[Clip]) -> None:
         for effect in source.effects:
             e = copy.deepcopy(effect)
             e.id = new_id()
-            for k in e.keys:
+            for k in [*e.keys, *(k for ks in e.pkeys.values() for k in ks)]:
                 k.id = new_id()
             target.effects.append(e)
 

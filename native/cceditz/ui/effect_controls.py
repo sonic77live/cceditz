@@ -13,7 +13,8 @@ from .scrub import ScrubField
 
 from .. import animation as an
 from .. import edit_ops as ops
-from .. import fx, remap
+from .. import fx, masks, remap
+from ..model import MASK_PROPS
 from ..compositor import BLEND_MODES, FIT_MODES, would_loop
 from ..session import Session
 from . import theme
@@ -102,12 +103,45 @@ class _PropRow(QWidget):
         return b
 
 
+MASK_ROWS = [("x", "Position X", "px", -100000, 100000), ("y", "Position Y", "px", -100000, 100000),
+             ("width", "Width", "px", 0, 100000), ("height", "Height", "px", 0, 100000), ("rotation", "Rotation", "\u00b0", -36000, 36000),
+             ("feather", "Feather", "px", 0, 5000), ("expansion", "Expansion", "px", -5000, 5000), ("opacity", "Opacity", "%", 0, 100)]
+
+
+class _MaskRow(QWidget):
+    """One animatable number of the selected mask: label, value (drag or type), stopwatch and keyframe button."""
+
+    def __init__(self, name: str, label: str, unit: str, lo: float, hi: float, controls: "EffectControls") -> None:
+        super().__init__()
+        self.name, self.controls = name, controls
+        self.setFixedHeight(28)
+        text = QLabel(label)
+        text.setObjectName("muted")
+        text.setFixedWidth(88)
+        self.spin = ScrubField(lo, hi, 1, f" {unit}" if unit else "", 1.0)
+        self.spin.setObjectName("value")
+        self.stopwatch = _PropRow._tool("\u25c7", "Animate: add a keyframe at the playhead")
+        self.key = _PropRow._tool("\u25c7", "Add or remove a keyframe at the playhead")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        row.addWidget(text)
+        row.addWidget(self.spin, 1)
+        row.addWidget(self.stopwatch)
+        row.addWidget(self.key)
+        self.spin.valueChanged.connect(lambda v: controls.mask_edit(name, lambda prop, t: an.set_value(prop, t, v), merge=True))
+        self.spin.scrubbing.connect(lambda v: controls.mask_edit(name, lambda prop, t: an.set_value(prop, t, v), live=True))
+        self.stopwatch.clicked.connect(lambda: controls.mask_edit(name, an.toggle_animated))
+        self.key.clicked.connect(lambda: controls.mask_edit(name, an.toggle_key))
+
+
 class EffectControls(QWidget):
     def __init__(self, session: Session) -> None:
         super().__init__()
         self.session = session
         self._loading = False
         self._layer_key = None
+        self._mask_key = None
 
         outer = panel_layout(self, "Clip")
         self.empty = muted("Select a clip on the timeline to edit its properties.", wrap=True)
@@ -163,11 +197,24 @@ class EffectControls(QWidget):
         self.color_button = ColorButton("#7c6cff", "Solid color")
         self.color_button.colorChanged.connect(lambda c: self._set_attr("color", c))
         self.color_row = self.layer_section.row("Color", self.color_button, False)
+        self.gradient_box = QComboBox()
+        for key, label in (("none", "Flat color"), ("linear", "Linear gradient"), ("radial", "Radial gradient")):
+            self.gradient_box.addItem(label, key)
+        self.gradient_box.activated.connect(lambda _: self._set_attr("gradient", self.gradient_box.currentData()))
+        self.gradient_row = self.layer_section.row("Gradient", self.gradient_box)
+        self.color2_button = ColorButton("#000000", "Second color")
+        self.color2_button.colorChanged.connect(lambda c: self._set_attr("color2", c))
+        self.color2_row = self.layer_section.row("Color 2", self.color2_button, False)
+        self.angle_field = NumberField(0, 360, 90, 0, " \u00b0")
+        self.angle_field.valueChanged.connect(lambda v: self._set_attr("gradient_angle", float(v), "gradient_angle"))
+        self.angle_row = self.layer_section.row("Direction", self.angle_field)
         self.layer_note = muted("Use Add or Screen to lay light leaks and overlays over footage. “Blurred background” "
                                 "fills a vertical video with a blurred copy of a wide clip.", wrap=True)
         self.layer_section.body.addWidget(self.layer_note)
         column.addWidget(self.layer_section)
 
+        self._build_shape(column)
+        self._build_masks(column)
         self._build_layer_controls(column)
         self._build_expressions(column)
 
@@ -184,6 +231,7 @@ class EffectControls(QWidget):
         self.volume = NumberField(0, 300, 100, 0, " %")
         self.volume.valueChanged.connect(lambda v: self._set_attr("volume", v / 100, f"volume"))
         self.audio_section.row("Volume", self.volume)
+        self.audio_section.body.addWidget(self.rows["gain"])
         self.fade_in = NumberField(0, 5, 0, 2, " s", 0.05, slider=False)
         self.fade_in.valueChanged.connect(lambda v: self._set_attr("fade_in", v, "fade_in"))
         self.audio_section.row("Fade in", self.fade_in, False)
@@ -197,10 +245,250 @@ class EffectControls(QWidget):
         self.scroll = scroll_area(self.content)
         outer.addWidget(self.scroll, 1)
 
+        session.mask_changed.connect(self.refresh)
         for signal in (session.changed, session.live_changed, session.selection_changed):
             signal.connect(self.refresh)
         session.player.time_changed.connect(self.refresh)
         self.refresh()
+
+    # --- shape layers ------------------------------------------------------------------------------------------
+
+    def _build_shape(self, column: QVBoxLayout) -> None:
+        from ..shapes import KINDS
+
+        self.shape_section = Section("Shape")
+        self.shape_kind = QComboBox()
+        for key, label in KINDS:
+            self.shape_kind.addItem(label, key)
+        self.shape_kind.activated.connect(lambda _: self._set_attr("sh_kind", self.shape_kind.currentData()))
+        self.shape_section.row("Shape", self.shape_kind)
+        self.shape_w = NumberField(1, 8000, 400, 0, " px", slider=False)
+        self.shape_w.valueChanged.connect(lambda v: self._set_attr("sh_w", float(v), "sh_w"))
+        self.shape_section.row("Width", self.shape_w, False)
+        self.shape_h = NumberField(0, 8000, 300, 0, " px", slider=False)
+        self.shape_h.valueChanged.connect(lambda v: self._set_attr("sh_h", float(v), "sh_h"))
+        self.shape_h_row = self.shape_section.row("Height", self.shape_h, False)
+        self.shape_radius = NumberField(0, 2000, 0, 0, " px", slider=False)
+        self.shape_radius.valueChanged.connect(lambda v: self._set_attr("sh_radius", float(v), "sh_radius"))
+        self.shape_radius_row = self.shape_section.row("Corner radius", self.shape_radius, False)
+        self.shape_sides = NumberField(3, 24, 5, 0, "", slider=False)
+        self.shape_sides.valueChanged.connect(lambda v: self._set_attr("sh_sides", int(v), "sh_sides"))
+        self.shape_sides_row = self.shape_section.row("Points", self.shape_sides, False)
+        self.shape_inner = NumberField(5, 95, 45, 0, " %")
+        self.shape_inner.valueChanged.connect(lambda v: self._set_attr("sh_inner", float(v), "sh_inner"))
+        self.shape_inner_row = self.shape_section.row("Inner radius", self.shape_inner)
+        self.shape_fill = QCheckBox("Fill")
+        self.shape_fill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.shape_fill.toggled.connect(lambda on: self._set_attr("sh_fill", bool(on)))
+        self.shape_fill_row = self.shape_section.row("Fill", self.shape_fill, False)
+        self.stroke_button = ColorButton("#ffffff", "Stroke color")
+        self.stroke_button.colorChanged.connect(lambda c: self._set_attr("sh_stroke", c))
+        self.shape_section.row("Stroke color", self.stroke_button, False)
+        self.stroke_width = NumberField(0, 400, 0, 1, " px")
+        self.stroke_width.valueChanged.connect(lambda v: self._set_attr("sh_stroke_w", float(v), "sh_stroke_w"))
+        self.shape_section.row("Stroke width", self.stroke_width)
+        self.shape_cap = QComboBox()
+        self.shape_cap.addItem("Flat ends", "flat")
+        self.shape_cap.addItem("Round ends", "round")
+        self.shape_cap.activated.connect(lambda _: self._set_attr("sh_cap", self.shape_cap.currentData()))
+        self.shape_section.row("Ends", self.shape_cap)
+        for name in ("trim_start", "trim_end"):
+            self.shape_section.body.addWidget(self.rows[name])
+        self.shape_section.body.addWidget(muted("Trim start / end animate the outline drawing itself on (stroke width above 0).", wrap=True))
+        column.addWidget(self.shape_section)
+
+    def _refresh_shape(self, clip, clips) -> None:
+        shapes_only = all(c.type == "shape" for c in clips)
+        self.shape_section.setVisible(shapes_only)
+        if not shapes_only:
+            return
+        kind = clip.sh_kind
+        self.shape_kind.setCurrentIndex(max(0, self.shape_kind.findData(kind)))
+        self.shape_w.setValue(clip.sh_w)
+        self.shape_h.setValue(clip.sh_h)
+        self.shape_h_row.setVisible(kind != "line")
+        self.shape_radius.setValue(clip.sh_radius)
+        self.shape_radius_row.setVisible(kind == "rect")
+        self.shape_sides.setValue(clip.sh_sides)
+        self.shape_sides_row.setVisible(kind in ("polygon", "star"))
+        self.shape_inner.setValue(clip.sh_inner)
+        self.shape_inner_row.setVisible(kind == "star")
+        self.shape_fill.setChecked(clip.sh_fill)
+        self.shape_fill_row.setVisible(kind != "line")
+        self.stroke_button.setColor(clip.sh_stroke)
+        self.stroke_width.setValue(clip.sh_stroke_w)
+        self.shape_cap.setCurrentIndex(max(0, self.shape_cap.findData(clip.sh_cap)))
+
+    # --- masks ----------------------------------------------------------------------------------------------------------
+
+    def _build_masks(self, column: QVBoxLayout) -> None:
+        self.mask_section = Section("Masks")
+        add_line = QWidget()
+        add_row = QHBoxLayout(add_line)
+        add_row.setContentsMargins(0, 0, 0, 0)
+        add_row.setSpacing(6)
+        for label, shape in (("Rectangle", "rect"), ("Ellipse", "ellipse"), ("Polygon", "polygon"), ("Star", "star")):
+            add_row.addWidget(button(label, lambda _=False, s=shape: self._add_mask(s), f"Add a {label.lower()} mask to this layer"))
+        self.mask_section.body.addWidget(add_line)
+        self.mask_box = QComboBox()
+        self.mask_box.setToolTip("Choose a mask to edit it here and with handles in the preview")
+        self.mask_box.activated.connect(lambda _: self.session.select_mask(self.mask_box.currentData() or None))
+        self.mask_section.row("Mask", self.mask_box)
+        self.mask_body = QWidget()
+        body = QVBoxLayout(self.mask_body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(6)
+        self.mask_mode = QComboBox()
+        for key, label in masks.MODES:
+            self.mask_mode.addItem(label, key)
+        self.mask_mode.activated.connect(lambda _: self._set_mask_attr("mode", self.mask_mode.currentData()))
+        mode_line = QWidget()
+        mode_row = QHBoxLayout(mode_line)
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.addWidget(self.mask_mode, 1)
+        self.mask_invert = QCheckBox("Invert")
+        self.mask_invert.toggled.connect(lambda on: self._set_mask_attr("invert", bool(on)))
+        self.mask_enabled = QCheckBox("On")
+        self.mask_enabled.toggled.connect(lambda on: self._set_mask_attr("enabled", bool(on)))
+        for box in (self.mask_invert, self.mask_enabled):
+            box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            mode_row.addWidget(box)
+        body.addWidget(mode_line)
+        self.mask_rows = {name: _MaskRow(name, label, unit, lo, hi, self) for name, label, unit, lo, hi in MASK_ROWS}
+        for row in self.mask_rows.values():
+            body.addWidget(row)
+        self.mask_round = NumberField(0, 2000, 0, 0, " px", slider=False)
+        self.mask_round.valueChanged.connect(lambda v: self._set_mask_attr("roundness", float(v)))
+        self.mask_round_row = QWidget()
+        round_row = QHBoxLayout(self.mask_round_row)
+        round_row.setContentsMargins(0, 0, 0, 0)
+        round_label = muted("Rounded")
+        round_label.setFixedWidth(88)
+        round_row.addWidget(round_label)
+        round_row.addWidget(self.mask_round, 1)
+        body.addWidget(self.mask_round_row)
+        tools = QWidget()
+        tool_row = QHBoxLayout(tools)
+        tool_row.setContentsMargins(0, 0, 0, 0)
+        tool_row.addWidget(button("Duplicate", self._duplicate_mask))
+        tool_row.addWidget(button("Delete mask", self._delete_mask))
+        tool_row.addStretch(1)
+        body.addWidget(tools)
+        self.mask_note = muted("Drag the mask in the preview (orange), its corners to resize, double-click a polygon edge to add a "
+                               "point, Shift + click a point to remove it. Masks come before effects and follow the layer.", wrap=True)
+        body.addWidget(self.mask_note)
+        self.mask_section.body.addWidget(self.mask_body)
+        column.addWidget(self.mask_section)
+
+    def _current_mask(self):
+        return self.session.selected_mask
+
+    def _refresh_masks(self, clip, clips, asset) -> None:
+        shown = len(clips) == 1 and clip.type != "null" and not (asset is not None and asset.kind == "audio")
+        self.mask_section.setVisible(shown)
+        if not shown:
+            return
+        current = self.session.selected_mask
+        key = (clip.id, tuple((m.id, m.name, m.shape) for m in clip.masks), current.id if current else "")
+        if key != self._mask_key:
+            self._mask_key = key
+            self.mask_box.blockSignals(True)
+            self.mask_box.clear()
+            self.mask_box.addItem("None selected" if clip.masks else "No masks yet", "")
+            names = dict(masks.SHAPES)
+            for i, m in enumerate(clip.masks):
+                self.mask_box.addItem(m.name or f"Mask {i + 1} \u00b7 {names.get(m.shape, m.shape)}", m.id)
+            self.mask_box.setCurrentIndex(max(0, self.mask_box.findData(current.id)) if current else 0)
+            self.mask_box.blockSignals(False)
+        self.mask_body.setVisible(current is not None)
+        if current is None:
+            return
+        was, self._loading = self._loading, True
+        self.mask_mode.setCurrentIndex(max(0, self.mask_mode.findData(current.mode)))
+        self.mask_invert.setChecked(current.invert)
+        self.mask_enabled.setChecked(current.enabled)
+        self.mask_round_row.setVisible(current.shape == "rect")
+        self.mask_round.setValue(current.roundness)
+        self._loading = was
+        local = self._local()
+        for name, row in self.mask_rows.items():
+            prop = getattr(current, name)
+            animated = bool(prop.keys)
+            value = an.value_at(prop, local)
+            if abs(row.spin.value() - value) > 1e-9:
+                row.spin.blockSignals(True)
+                row.spin.setValue(value)
+                row.spin.blockSignals(False)
+            row.stopwatch.setText("\u25c6" if animated else "\u25c7")
+            row.key.setVisible(animated)
+            row.key.setText("\u25c6" if an.key_at(prop, local) else "\u25c7")
+
+    def _add_mask(self, shape: str) -> None:
+        from . import gizmo
+
+        clip = self.session.selected_clip
+        if clip is None:
+            return
+        box = gizmo.content_rect(self.session.project, clip)
+        w, h = (box.width(), box.height()) if box is not None else (self.session.project.width, self.session.project.height)
+        size = min(w, h) * 0.6
+        if shape == "star":
+            mask = masks.new_mask("polygon", size, size)
+            mask.points = masks.star_points(5)
+        elif shape == "polygon":
+            mask = masks.new_mask("polygon", size, size)
+        else:
+            mask = masks.new_mask(shape, w * 0.6, h * 0.6)
+        clip.masks.append(mask)
+        self._mask_key = None
+        self.session.select_mask(mask.id)
+        self.session.commit()
+
+    def _set_mask_attr(self, attr: str, value) -> None:
+        mask = self._current_mask()
+        if mask is None or self._loading:
+            return
+        if getattr(mask, attr) != value:
+            setattr(mask, attr, value)
+            self.session.commit(f"{mask.id}:{attr}" if attr == "roundness" else None)
+
+    def _delete_mask(self) -> None:
+        clip, mask = self.session.selected_clip, self._current_mask()
+        if clip is None or mask is None:
+            return
+        clip.masks = [m for m in clip.masks if m.id != mask.id]
+        self._mask_key = None
+        self.session.select_mask(None)
+        self.session.commit()
+
+    def _duplicate_mask(self) -> None:
+        import copy
+
+        from ..model import new_id
+
+        clip, mask = self.session.selected_clip, self._current_mask()
+        if clip is None or mask is None:
+            return
+        twin = copy.deepcopy(mask)
+        twin.id = new_id()
+        twin.name = ""
+        for prop in (getattr(twin, n) for n in MASK_PROPS):
+            for k in prop.keys:
+                k.id = new_id()
+        clip.masks.insert(clip.masks.index(mask) + 1, twin)
+        self._mask_key = None
+        self.session.select_mask(twin.id)
+        self.session.commit()
+
+    def mask_edit(self, name: str, change, merge: bool = False, live: bool = False) -> None:
+        mask, clip = self._current_mask(), self.session.selected_clip
+        if mask is None or clip is None or self._loading:
+            return
+        change(getattr(mask, name), self._local(clip))
+        if live:
+            self.session.touch()
+        else:
+            self.session.commit(f"{mask.id}:{name}" if merge else None)
 
     # --- layer controls: name, eye, solo, parent, motion blur, track matte --------------------------------------
 
@@ -428,9 +716,11 @@ class EffectControls(QWidget):
             return visual
         if attr == "fit":
             return visual and clip.type == "media"
-        if attr == "color":
-            return clip.type == "solid"
-        if attr in ("volume", "fade_in", "fade_out"):
+        if attr in ("color", "color2", "gradient", "gradient_angle"):
+            return clip.type == "solid" or (clip.type == "shape" and attr == "color")
+        if attr.startswith("sh_"):
+            return clip.type == "shape"
+        if attr in ("volume", "fade_in", "fade_out", "gain"):
             return sounds
         if attr in ("speed", "time_map"):
             return timed
@@ -453,7 +743,7 @@ class EffectControls(QWidget):
         asset = project.asset(clip.asset_id) if clip.type == "media" else None
         kinds = [self._kinds(c) for c in clips]
         timed, visual, sounds = (all(k[i] for k in kinds) for i in range(3))  # several clips: only what they all have
-        names = {"text": "Text", "solid": "Solid", "adjust": "Adjustment layer", "null": "Null object"}
+        names = {"text": "Text", "solid": "Solid", "adjust": "Adjustment layer", "null": "Null object", "shape": "Shape"}
         if len(clips) > 1:
             self.header_name.setText(f"{len(clips)} clips selected")
             self.header_extra.setText("common properties")
@@ -480,7 +770,13 @@ class EffectControls(QWidget):
         self.layer_section.setVisible(visual)
         self.fit_row.setVisible(all(c.type == "media" for c in clips))
         self.layer_note.setVisible(all(c.type == "media" for c in clips))
-        self.color_row.setVisible(all(c.type == "solid" for c in clips))
+        self.color_row.setVisible(all(c.type in ("solid", "shape") for c in clips))
+        solids = all(c.type == "solid" for c in clips)
+        for widget in (self.gradient_row, self.color2_row):
+            widget.setVisible(solids)
+        self.angle_row.setVisible(solids and clip.gradient == "linear")
+        self.color2_row.setVisible(solids and clip.gradient != "none")
+        self._refresh_shape(clip, clips)
         self.audio_section.setVisible(sounds)
         self.cutout.setVisible(self.cutout.applies())
         if self.cutout.isVisibleTo(self):
@@ -490,11 +786,15 @@ class EffectControls(QWidget):
         self.blend_box.setCurrentIndex(self.blend_box.findData(clip.blend))
         self.fit_box.setCurrentIndex(self.fit_box.findData(clip.fit))
         self.color_button.setColor(clip.color)
+        self.color2_button.setColor(clip.color2)
+        self.gradient_box.setCurrentIndex(max(0, self.gradient_box.findData(clip.gradient)))
+        self.angle_field.setValue(clip.gradient_angle)
         self.volume.setValue(clip.volume * 100)
         self.fade_in.setValue(clip.fade_in)
         self.fade_out.setValue(clip.fade_out)
         self._refresh_layer_controls(clip, clips, visual)
         self._refresh_expressions(clip)
+        self._refresh_masks(clip, clips, asset)
         self._loading = False
 
         local = self._local()

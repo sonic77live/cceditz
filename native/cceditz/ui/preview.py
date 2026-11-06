@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QToolButton, QVBoxLayout, QWidget
 
 from ..frames import timecode
+from ..player import QUALITIES
 from ..session import Session
 from . import gizmo, theme
 
@@ -19,10 +20,12 @@ class PreviewWidget(QWidget):
         self.zoom = 1.0          # 1 = as large as fits
         self.safe_area = False   # draw the title-safe frame
         self.handles = True      # the move / scale / rotate handles of the selected layer
+        self.grid = False        # thirds, center lines and a fine grid
         self._drag: gizmo.GizmoDrag | None = None
         self.setMouseTracking(True)
         session.player.picture_changed.connect(self.update)
         session.selection_changed.connect(self.update)
+        session.mask_changed.connect(self.update)
         session.changed.connect(self.update)
 
     # --- the composition box and the handles of the selected layer ---------------------------------------------
@@ -51,11 +54,37 @@ class PreviewWidget(QWidget):
         geo = gizmo.Geometry(self.session.project, clip, player.time)
         return geo if geo.valid else None
 
+    def mask_geometry(self) -> "gizmo.MaskGeometry | None":
+        """The mask being edited (it gets its own handles and takes the mouse before the layer does)."""
+        clip, mask = self.session.selected_clip, self.session.selected_mask
+        player = self.session.player
+        if not self.handles or clip is None or mask is None or not (clip.start <= player.time <= clip.end):
+            return None
+        geo = gizmo.MaskGeometry(self.session.project, clip, mask, player.time)
+        return geo if geo.valid else None
+
+    def mouseDoubleClickEvent(self, e) -> None:
+        geo = self.mask_geometry()
+        if geo is not None and geo.vertices and gizmo.add_vertex(geo, self._to_composition(e.position())):
+            self.session.commit()
+
     def mousePressEvent(self, e) -> None:
         if e.button() != Qt.MouseButton.LeftButton:
             return
         point = self._to_composition(e.position())
         _, scale = self._box()
+        mask_geo = self.mask_geometry()
+        if mask_geo is not None:
+            hit = gizmo.mask_hit(mask_geo, point, 1 / scale)
+            if hit is not None:
+                if hit[0] == "vertex" and e.modifiers() & Qt.KeyboardModifier.ShiftModifier:  # Shift + click removes a point
+                    if gizmo.remove_vertex(mask_geo, hit[1]):
+                        self.session.commit()
+                    return
+                if not mask_geo.clip.locked:
+                    self._drag = gizmo.MaskDrag(hit, mask_geo, point, bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+                return
+            self.session.select_mask(None)  # a click outside the mask goes back to the layer
         geo = self.geometry()
         shift = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         alt = bool(e.modifiers() & Qt.KeyboardModifier.AltModifier)
@@ -72,6 +101,8 @@ class PreviewWidget(QWidget):
         if geo.clip.locked:
             return
         self._drag = gizmo.GizmoDrag(mode, geo, point, shift)
+        if not (e.modifiers() & Qt.KeyboardModifier.ControlModifier):  # Ctrl: no snapping
+            self._drag.snap = 7 / scale
 
     def mouseMoveEvent(self, e) -> None:
         point = self._to_composition(e.position())
@@ -80,8 +111,14 @@ class PreviewWidget(QWidget):
             self._drag.update(point)
             self.session.touch()
             return
-        geo = self.geometry()
         _, scale = self._box()
+        mask_geo = self.mask_geometry()
+        if mask_geo is not None:
+            hit = gizmo.mask_hit(mask_geo, point, 1 / scale)
+            self.setCursor({"move": Qt.CursorShape.SizeAllCursor, "corner": Qt.CursorShape.SizeFDiagCursor,
+                            "vertex": Qt.CursorShape.PointingHandCursor}.get(hit[0] if hit else None, Qt.CursorShape.ArrowCursor))
+            return
+        geo = self.geometry()
         mode = gizmo.hit_test(geo, point, 1 / scale, bool(e.modifiers() & Qt.KeyboardModifier.AltModifier)) if geo else None
         self.setCursor({"move": Qt.CursorShape.SizeAllCursor, "scale": Qt.CursorShape.SizeFDiagCursor,
                         "rotate": Qt.CursorShape.CrossCursor, "anchor": Qt.CursorShape.PointingHandCursor}.get(mode, Qt.CursorShape.ArrowCursor))
@@ -90,6 +127,60 @@ class PreviewWidget(QWidget):
         drag, self._drag = self._drag, None
         if drag is not None:
             self.session.commit()
+
+    def _paint_grid(self, p: QPainter, box: QRectF) -> None:
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 22), 1))
+        for i in range(1, 20):  # a fine grid: every 5 %
+            x, y = box.left() + box.width() * i / 20, box.top() + box.height() * i / 20
+            p.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
+            p.drawLine(QPointF(box.left(), y), QPointF(box.right(), y))
+        p.setPen(QPen(QColor(255, 255, 255, 80), 1))
+        for f in (1 / 3, 2 / 3):  # the rule of thirds
+            p.drawLine(QPointF(box.left() + box.width() * f, box.top()), QPointF(box.left() + box.width() * f, box.bottom()))
+            p.drawLine(QPointF(box.left(), box.top() + box.height() * f), QPointF(box.right(), box.top() + box.height() * f))
+        p.setPen(QPen(QColor(255, 120, 120, 120), 1, Qt.PenStyle.DashLine))  # the center
+        p.drawLine(QPointF(box.center().x(), box.top()), QPointF(box.center().x(), box.bottom()))
+        p.drawLine(QPointF(box.left(), box.center().y()), QPointF(box.right(), box.center().y()))
+
+    def _paint_guides(self, p: QPainter, box: QRectF) -> None:
+        """The lines a layer snaps to while it is dragged."""
+        p.setPen(QPen(QColor("#ff3df0"), 1.2))
+        for axis, value in self._drag.guides:
+            a = self._to_widget(QPointF(value, 0)) if axis == "v" else self._to_widget(QPointF(0, value))
+            if axis == "v":
+                p.drawLine(QPointF(a.x(), box.top() - 6), QPointF(a.x(), box.bottom() + 6))
+            else:
+                p.drawLine(QPointF(box.left() - 6, a.y()), QPointF(box.right() + 6, a.y()))
+
+    def _paint_motion_path(self, p: QPainter) -> None:
+        clip = self.session.selected_clip
+        if clip is None or clip.type in ("adjust",):
+            return
+        path, keys = gizmo.motion_path(self.session.project, clip)
+        if len(path) < 2:
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 150), 1.2, Qt.PenStyle.DashLine))
+        p.drawPolyline(QPolygonF([self._to_widget(q) for q in path]))
+        p.setPen(QPen(QColor("#ffd24a"), 1.5))
+        p.setBrush(QColor("#ffd24a"))
+        for q in keys:
+            w = self._to_widget(q)
+            p.drawEllipse(w, 3.5, 3.5)
+
+    def _paint_mask(self, p: QPainter, geo: "gizmo.MaskGeometry") -> None:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        outline = QPolygonF([self._to_widget(q) for q in geo.outline()])
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor("#ffb020"), 2))
+        p.drawPolygon(outline)
+        p.setPen(QPen(QColor("#ffb020"), 1.5))
+        p.setBrush(QColor("white"))
+        for q in (geo.vertices or geo.corners):
+            w = self._to_widget(q)
+            p.drawRect(QRectF(w.x() - 4, w.y() - 4, 8, 8))
 
     def _paint_handles(self, p: QPainter, geo: "gizmo.Geometry") -> None:
         _, scale = self._box()
@@ -135,9 +226,19 @@ class PreviewWidget(QWidget):
             safe = QRectF(box.center().x() - w * 0.45, box.center().y() - h * 0.45, w * 0.9, h * 0.9)
             p.setPen(QPen(QColor(255, 255, 255, 110), 1, Qt.PenStyle.DashLine))
             p.drawRect(safe)
-        geo = self.geometry()
-        if geo is not None and not self.session.player.playing:
-            self._paint_handles(p, geo)
+        if self.grid:
+            self._paint_grid(p, box)
+        if self.handles and not self.session.player.playing:
+            self._paint_motion_path(p)
+        if isinstance(self._drag, gizmo.GizmoDrag):
+            self._paint_guides(p, box)
+        mask_geo = self.mask_geometry()
+        if mask_geo is not None and not self.session.player.playing:
+            self._paint_mask(p, mask_geo)
+        else:
+            geo = self.geometry()
+            if geo is not None and not self.session.player.playing:
+                self._paint_handles(p, geo)
 
 
 class PreviewPanel(QWidget):
@@ -189,6 +290,14 @@ class PreviewPanel(QWidget):
         for label, zoom in (("Fit", 1.0), ("75 %", 0.75), ("50 %", 0.5)):
             fit_menu.addAction(label).triggered.connect(lambda _=False, l=label, z=zoom: self._set_zoom(l, z))
         self.fit_button.setMenu(fit_menu)
+        self.quality_button = QPushButton("Auto  \u25be")
+        self.quality_button.setObjectName("chip")
+        self.quality_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.quality_button.setToolTip("Preview resolution: lower it to keep heavy edits playing smoothly. The export is always full quality.")
+        quality_menu = QMenu(self.quality_button)
+        for label in QUALITIES:
+            quality_menu.addAction(label).triggered.connect(lambda _=False, l=label: self._set_quality(l))
+        self.quality_button.setMenu(quality_menu)
         self.safe_button = QPushButton("Safe area")
         self.safe_button.setObjectName("chip")
         self.safe_button.setCheckable(True)
@@ -203,10 +312,19 @@ class PreviewPanel(QWidget):
                                        "is the anchor point (Alt + drag it to move the pivot without moving the picture). "
                                        "Shift: keep to one axis / rotate in 15° steps.")
         self.handles_button.toggled.connect(self._set_handles)
+        self.grid_button = QPushButton("Grid")
+        self.grid_button.setObjectName("chip")
+        self.grid_button.setCheckable(True)
+        self.grid_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.grid_button.setToolTip("Rule of thirds, center lines and a fine grid. Layers snap to the center and the edges while you "
+                                    "drag them (hold Ctrl to move freely).")
+        self.grid_button.toggled.connect(self._set_grid)
         top_row.setSpacing(10)
         top_row.addWidget(self.fit_button)
+        top_row.addWidget(self.quality_button)
         top_row.addWidget(self.safe_button)
         top_row.addWidget(self.handles_button)
+        top_row.addWidget(self.grid_button)
         top_row.addStretch(1)
         top_row.addWidget(self.info_label)
 
@@ -256,6 +374,14 @@ class PreviewPanel(QWidget):
     def _set_zoom(self, label: str, zoom: float) -> None:
         self.fit_button.setText(f"{label}  ▾")
         self.preview.zoom = zoom
+        self.preview.update()
+
+    def _set_quality(self, label: str) -> None:
+        self.quality_button.setText(f"{label}  \u25be")
+        self.session.player.set_quality(label)
+
+    def _set_grid(self, on: bool) -> None:
+        self.preview.grid = on
         self.preview.update()
 
     def _set_handles(self, on: bool) -> None:

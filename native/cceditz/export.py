@@ -30,6 +30,17 @@ from .model import Clip, Project
 from .player import Feed
 
 QUALITY = {"Fast": ("veryfast", "23"), "Balanced": ("medium", "20"), "High": ("slow", "16")}
+CODECS = {"H.264": ".mp4", "H.265": ".mp4", "ProRes": ".mov"}  # what the export can be (and the file ending each uses)
+
+
+def video_args(codec: str, preset: str, crf: str) -> list[str]:
+    """The ffmpeg options that encode the picture. H.264 plays everywhere, H.265 is about half the size, ProRes 422 HQ is a
+    large, edit-friendly master for other editors."""
+    if codec == "H.265":
+        return ["-c:v", "libx265", "-preset", preset, "-crf", str(int(crf) + 4), "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]
+    if codec == "ProRes":
+        return ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]
+    return ["-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"]
 PREWARM = 1.0  # seconds before a clip starts that its decoder is started
 MIN_FRAMES_PER_WORKER = 60
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -87,11 +98,10 @@ class FrameRenderer:
         self.feeds.clear()
 
 
-def encoder_command(size: tuple[int, int], fps: int, preset: str, crf: str, out: str) -> list[str]:
-    """ffmpeg reading raw frames from its input and writing an H.264 video (no sound)."""
+def encoder_command(size: tuple[int, int], fps: int, preset: str, crf: str, out: str, codec: str = "H.264") -> list[str]:
+    """ffmpeg reading raw frames from its input and writing a video (no sound)."""
     return [ffmpeg.find_tool("ffmpeg"), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", ffmpeg.PIXEL_FORMAT,
-            "-s", f"{size[0]}x{size[1]}", "-framerate", str(fps), "-i", "-", "-an",
-            "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p", out]
+            "-s", f"{size[0]}x{size[1]}", "-framerate", str(fps), "-i", "-", "-an", *video_args(codec, preset, crf), out]
 
 
 class Exporter(QThread):
@@ -101,8 +111,10 @@ class Exporter(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, project: Project, path: str, height: int, quality: str, workers: int | None = None) -> None:
+    def __init__(self, project: Project, path: str, height: int, quality: str, workers: int | None = None,
+                 codec: str = "H.264") -> None:
         super().__init__()
+        self.codec = codec if codec in CODECS else "H.264"
         self.project = Project.from_dict(project.to_dict())  # a copy: editing while exporting must not matter
         self.path, self.height, self.quality = path, height, quality
         self.workers = workers  # None: decided from the length and the computer
@@ -129,6 +141,21 @@ class Exporter(QThread):
             out.writeframes(samples.tobytes())
         return path
 
+    @staticmethod
+    def _level_filter(clip: Clip) -> str:
+        """An ffmpeg volume filter that follows the keyframed (or wiggling) Level of the clip, or nothing if it is constant."""
+        from .animation import has_expression, sampled_points
+
+        prop = clip.transform.gain
+        if not prop.keys and not has_expression(prop):
+            return f"volume={prop.value / 100.0:.4f}," if abs(prop.value - 100.0) > 1e-6 else ""
+        points = [(t, max(0.0, v) / 100.0) for t, v in sampled_points(prop, clip.duration)]
+        expr = f"{points[-1][1]:.4f}"
+        for (t0, v0), (t1, v1) in reversed(list(zip(points, points[1:]))):
+            span = max(t1 - t0, 1e-6)
+            expr = f"if(lt(t,{t1:.4f}),{v0:.4f}+({v1 - v0:.4f})*(t-{t0:.4f})/{span:.4f},{expr})"
+        return f"volume='{expr}':eval=frame,"
+
     def _sound(self, folder: Path) -> tuple[list[str], list[str]]:
         """(inputs, options): every clip with sound becomes an input, delayed to its place and mixed.
         Input 0 is the picture."""
@@ -152,8 +179,9 @@ class Exporter(QThread):
             else:  # a speed change: the sound is rendered here and handed to ffmpeg as a file
                 inputs += ["-i", str(self._render_speed_audio(clip, asset, folder / f"speed{i}.wav"))]
                 trim = ""
+            level = self._level_filter(clip)
             filters.append(
-                f"[{i}:a]{trim}volume={clip.volume},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                f"[{i}:a]{trim}volume={clip.volume},{level}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
                 f"adelay={delay}:all=1[a{i}]")
             labels.append(f"[a{i}]")
         if not labels:
@@ -211,7 +239,7 @@ class Exporter(QThread):
             ffmpeg.find_tool("ffmpeg"), "-y", "-v", "error",
             "-f", "rawvideo", "-pix_fmt", ffmpeg.PIXEL_FORMAT, "-s", f"{size[0]}x{size[1]}", "-framerate", str(project.fps), "-i", "-",
             *inputs, *sound, "-t", f"{duration:.6f}",
-            "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p", "-movflags", "+faststart", self.path,
+            *video_args(self.codec, preset, crf), "-movflags", "+faststart", self.path,
         ]
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
         errors: list[bytes] = []
@@ -252,7 +280,7 @@ class Exporter(QThread):
         env = {**os.environ, "PYTHONPATH": root + os.pathsep + os.environ.get("PYTHONPATH", "")}
         done = [0] * workers
         errors: list[list[bytes]] = [[] for _ in range(workers)]
-        segments = [folder / f"segment{i}.mp4" for i in range(workers)]
+        segments = [folder / f"segment{i}{CODECS[self.codec]}" for i in range(workers)]
 
         def watch(index: int, process: subprocess.Popen) -> None:
             for line in process.stdout:
@@ -265,7 +293,7 @@ class Exporter(QThread):
         for i in range(workers):
             worker = [sys.executable, "--segment"] if getattr(sys, "frozen", False) else [sys.executable, "-m", "cceditz.segment"]
             command = [*worker, str(project_file), str(segments[i]), str(self.height),
-                       str(bounds[i]), str(bounds[i + 1]), preset, crf]
+                       str(bounds[i]), str(bounds[i + 1]), preset, crf, self.codec]
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=root, env=env,
                                        creationflags=_NO_WINDOW)
             self._processes.append(process)

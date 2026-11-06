@@ -21,6 +21,9 @@ PROPS: list[tuple[str, str, str, float, float]] = [
     ("rot_y", "3D turn", "°", -360, 360),
     ("anchor_x", "Anchor X", "px", -100000, 100000),
     ("anchor_y", "Anchor Y", "px", -100000, 100000),
+    ("trim_start", "Trim start", "%", 0, 100),
+    ("trim_end", "Trim end", "%", 0, 100),
+    ("gain", "Level", "%", 0, 400),
     ("speed", "Speed", "%", 0, 1600),
     ("time_map", "Time remap", "s", 0, 36000),
 ]
@@ -159,6 +162,20 @@ def value_at(prop: Prop, t: float) -> float:
     if prop.wiggle_amp and prop.wiggle_freq:
         value += prop.wiggle_amp * wiggle_noise(prop.seed, t * prop.wiggle_freq)
     return value
+
+
+def sampled_points(prop: Prop, duration: float) -> list[tuple[float, float]]:
+    """(time, value) points that follow the property closely when joined by straight lines: the keys, extra points inside eased
+    moves, and, for a wiggle, a dense sampling. Used where only straight segments can be handed on (the sound export)."""
+    times = {0.0, max(0.0, duration)}
+    times.update(k.time for k in prop.keys if 0 <= k.time <= duration)
+    ordered = sorted(times)
+    extra = set()
+    for a, b in zip(ordered, ordered[1:]):
+        steps = 24 if (prop.wiggle_amp and prop.wiggle_freq) else (8 if prop.keys else 1)
+        steps = max(steps, int((b - a) * 20) if (prop.wiggle_amp and prop.wiggle_freq) else steps)
+        extra.update(a + (b - a) * i / steps for i in range(1, steps))
+    return [(t, value_at(prop, t)) for t in sorted(times | extra)]
 
 
 def has_expression(prop: Prop) -> bool:

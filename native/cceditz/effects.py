@@ -771,13 +771,22 @@ def active(effects: list[Effect]) -> list[Effect]:
 
 
 def at_time(effect: Effect, local: float) -> Effect:
-    """The effect with its amount as animated at `local` seconds into the clip."""
-    if not effect.keys:
+    """The effect with its amount and parameters as animated at `local` seconds into the clip."""
+    if not effect.keys and not effect.pkeys:
         return effect
     from .animation import value_at
     from .model import Prop
 
-    return replace(effect, amount=value_at(Prop(effect.amount, effect.keys), local))
+    changes = {}
+    if effect.keys:
+        changes["amount"] = value_at(Prop(effect.amount, effect.keys), local)
+    animated = {n: ks for n, ks in effect.pkeys.items() if ks}
+    if animated:
+        params = dict(effect.params)
+        for name, keys in animated.items():
+            params[name] = value_at(Prop(float(params.get(name, 0.0)), keys), local)
+        changes["params"] = params
+    return replace(effect, **changes)
 
 
 def geometry(effects: list[Effect], ctx: Context, clip: Clip, local: float) -> tuple[float, float, float, float]:
@@ -820,3 +829,7 @@ def apply_pixel(img: QImage, effects: list[Effect], ctx: Context, clip: Clip, lo
     for e, env in todo:
         a = np.ascontiguousarray(PIXEL[e.type](a, e, env, ctx))
     return to_image(a)
+
+
+# the second half of the catalog (registers itself)
+from . import effects_more  # noqa: E402,F401

@@ -24,7 +24,31 @@ def _s(project: Project, size: float = 0.125, **kw) -> TextStyle:
 def looks(project: Project) -> dict[str, Look]:
     """All looks, sized for the composition. Names are what the user sees."""
     h = min(project.width, project.height) * (1.0 if project.width >= project.height else 1.45)  # (a vertical video is narrow: text may be bigger)
+    clean = {
+        # --- the clean looks real edits use: light weights, wide tracking, rules and plates instead of outlines and glow
+        "Minimal": Look(_s(project, 0.05, font="Segoe UI", weight=300, uppercase=True, color="#ffffff", stroke=0.0, shadow=False,
+                           letter_spacing=h * 0.028, anim="Track in", anim_by="line", anim_time=1.1, anim_stagger=0.0)),
+        "Editorial": Look(_s(project, 0.085, font="Georgia", italic=True, uppercase=False, color="#f4efe6", stroke=0.0, shadow=True,
+                             anim="Line reveal", anim_by="line", anim_time=0.7, anim_stagger=0.12)),
+        "Title card": Look(_s(project, 0.11, font="Bahnschrift", weight=600, uppercase=True, color="#ffffff", stroke=0.0, shadow=False,
+                              letter_spacing=h * 0.008, rule="both", anim="Wipe", anim_time=0.8)),
+        "Lower third": Look(_s(project, 0.045, font="Segoe UI", weight=600, uppercase=False, align="left", color="#ffffff", stroke=0.0,
+                               shadow=False, rule="above", anim="Line reveal", anim_by="line", anim_time=0.6, anim_stagger=0.1)),
+        "Subtitle": Look(_s(project, 0.048, font="Segoe UI", weight=600, uppercase=False, color="#ffffff", stroke=0.0, shadow=False,
+                            bg_color="#000000", bg_opacity=55.0, bg_pad=h * 0.018, bg_radius=h * 0.012, anim="Fade", anim_time=0.2,
+                            anim_by="line", anim_stagger=0.0)),
+        "Mono tag": Look(_s(project, 0.032, font="Consolas", weight=400, uppercase=True, color="#ffffff", stroke=0.0, shadow=False,
+                            letter_spacing=h * 0.012, bg_color="#000000", bg_opacity=70.0, bg_pad=h * 0.014, bg_radius=h * 0.004,
+                            anim="Typewriter", anim_stagger=0.03)),
+        "Hollow": Look(_s(project, 0.14, font="Bahnschrift", weight=700, uppercase=True, color="#ffffff", stroke=0.012,
+                          stroke_color="#ffffff", shadow=False, fill_opacity=0.0, letter_spacing=h * 0.006, anim="Wipe", anim_time=0.9)),
+        "Big light": Look(_s(project, 0.2, font="Segoe UI", weight=200, uppercase=False, color="#ffffff", stroke=0.0, shadow=False,
+                             letter_spacing=-h * 0.006, anim="Fade", anim_time=1.0)),
+        "Documentary": Look(_s(project, 0.048, font="Georgia", uppercase=True, color="#e8e0d0", stroke=0.0, shadow=True,
+                               letter_spacing=h * 0.02, rule="below", anim="Fade", anim_time=0.9, anim_by="line", anim_stagger=0.0)),
+    }
     return {
+        **clean,
         "Phonk": Look(_s(project, font="Impact", anim="Pop", beat="beats", shadow=True)),
         "Red alert": Look(_s(project, font="Impact", color="#ff2b2b", stroke_color="#ffffff", glow_radius=h * 0.03,
                              glow_color="#ff0000", anim="Zoom out", beat="beats")),

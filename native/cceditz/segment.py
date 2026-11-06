@@ -18,11 +18,12 @@ from .model import Project
 
 
 def main(argv: list[str]) -> int:
-    project_file, out, height, first, last, preset, crf = argv
+    project_file, out, height, first, last, preset, crf, *rest = argv
+    codec = rest[0] if rest else "H.264"
     app = QGuiApplication([])  # (fonts and painting need it)
     project = Project.from_dict(json.loads(Path(project_file).read_text(encoding="utf-8")))
     size = export_size(project, int(height))
-    process = subprocess.Popen(encoder_command(size, project.fps, preset, crf, out), stdin=subprocess.PIPE,
+    process = subprocess.Popen(encoder_command(size, project.fps, preset, crf, out, codec), stdin=subprocess.PIPE,
                                stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     renderer = FrameRenderer(project, size)
     failure = ""

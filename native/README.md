@@ -43,7 +43,10 @@ from itself (`CCEditz.exe --segment ...`) and finds ffmpeg in its `ffmpeg` folde
 | `fx.py` | Animation presets (intros, effects on every beat, speed ramps). They only write ordinary keyframes |
 | `captions.py` | Speech to text with word timestamps (faster-whisper, local) and turning words into styled text clips |
 | `youtube.py` | YouTube search and download with yt-dlp |
-| `ui/gizmo.py` | The handles in the preview (move, scale, rotate, anchor), click-to-select |
+| `masks.py`, `shapes.py` | Layer masks (shapes, feather, modes, keyframes) and vector shape layers with trim paths |
+| `effects_more.py` | The pro half of the effect catalog: levels, curves, keying, wipes, overlays, stylize |
+| `ui/gizmo.py` | The handles in the preview (move, scale, rotate, anchor, masks), snapping, motion path |
+| `ui/curve_editor.py` | The visual easing-curve editor |
 | `ui/` | Project list, editor window, timeline, media browser, effect controls, dialogs |
 
 Projects are saved automatically as JSON in `%APPDATA%\CCEditz\projects`. They reference your media files
@@ -105,6 +108,58 @@ Everything below writes ordinary properties and keyframes, so it can be undone, 
   renders only that part, with its sound. Right-click the timeline for these.
 * **Copy, paste, duplicate**: `Ctrl+C` / `Ctrl+V` (at the playhead, links between pasted layers are kept), `Ctrl+D` duplicates
   after the clip, `Ctrl+Shift+V` pastes the effects of the copied clip onto the selection.
+
+### The pro toolbox (masks, shapes, clean type, plugins built in)
+
+**Masks** (Clip tab → *Masks*): rectangle, ellipse, polygon and star masks on any layer, including text, shapes and adjustment layers
+(a masked adjustment layer limits its effects to an area). Each mask has a mode (*Add*, *Subtract*, *Intersect*, *Difference*),
+*Invert*, *Feather*, *Expansion*, *Opacity*, rounded corners and position / size / rotation, and **every number can be keyframed or
+wiggled**. Masks come before effects (as in After Effects) and follow their layer. In the preview the selected mask has orange
+handles: drag it, drag a corner to resize (`Shift`: keep proportions), drag a polygon point, double-click an edge to add a point,
+`Shift`+click a point to remove it. A click outside the mask goes back to the layer.
+
+**Shape layers** (*+ Shape*): vector rectangles (with rounded corners), ellipses, lines, polygons and stars with fill, stroke and
+**trim paths**: keyframe *Trim start / Trim end* and an outline draws itself on. Shapes are sharp at any size and make clean frames,
+lower thirds, underlines and bars. *Solids* can be a linear or radial **gradient**.
+
+**Clean typography** (Text tab): the new default text is plain and light, not Impact with an outline. Weights from *Thin* to *Black*,
+alignment of several lines, box width (wrapping), word spacing, *Fill opacity* (0 + an outline = hollow letters), thin **rules** above
+and below, and a **box behind** the text (subtitle plates). Clean looks come first: *Minimal*, *Editorial*, *Title card*, *Lower third*,
+*Subtitle*, *Mono tag*, *Hollow*, *Big light*, *Documentary*; the loud ones (*Phonk*, *Neon*, *Chrome 3D*...) are still there. New
+letter animations that are made for edits: **Line reveal** (each line slides up out of an invisible slot), **Wipe** (uncovered from
+the left), **Track in** (letters settle together while fading in) and **Fade**.
+
+**Effects you would otherwise buy plugins for** (FX tab, grouped):
+
+| Group | Effects |
+|---|---|
+| Color | Levels, Curves, Color balance (teal shadows / orange highlights), Vibrance, Fill |
+| Blur / Light | Gaussian blur (true), Bloom |
+| Stylize | Drop shadow, Outline, Long shadow, Halftone, Scanlines (CRT) |
+| Transition | Linear wipe, Radial wipe, Iris wipe: animate the Amount (or use *start* / *end* on a clip) |
+| Keying | Color key (with spill removal), **Remove background** (AI, every frame of a video; the model is downloaded once) |
+| Overlay | Lens flare, Anamorphic streaks, Dust & scratches, Film burn, Bokeh, Fractal noise, Gradient ramp, Border, Camcorder |
+| Glitch | Lens aberration (plus the classic ones) |
+
+*Looks* now start with grades and finishing instead of glitch packs: *Teal & orange*, *Clean grade*, *Film emulation*, *Moody*,
+*Bleach bypass*, *Soft diffusion*, *Fog*, *Lens glow*, *Light leaks*, *Camcorder 2004*, *Halftone print*, *Soft frame*. *Transitions* has
+*Wipe right / down*, *Iris*, *Clock*, *Blur in* and *Film burn* next to the whip pans. Sizes in effects are meant for a 1920-wide frame
+and scale with the preview and the export.
+
+**Every parameter is keyframable**: in the FX tab each number has a stopwatch (and, while animated, previous / key / next), next to
+the Amount. **Level** (Clip → Sound) keyframes the audio volume: duck music under a hit; it works in the preview and the export.
+**More blend modes**: soft light, hard light, color dodge, color burn, exclusion.
+
+**Curve editor** (*More ▾ → Curve editor…*): drag the two handles of a bezier ease, with a moving dot to feel it and presets
+(*Whip*, *Punch*, *Overshoot*, *Anticipate*, ...). It applies to the selected keyframes.
+
+**Viewer tools**: *Grid* (thirds, center lines, fine grid) and **smart snapping**: a layer snaps to the center and the edges of the
+frame while you drag it (hold `Ctrl` to move freely, guides show in magenta). A keyframed position (or a wiggle) shows its **motion
+path** with yellow keyframe dots. The *Quality* menu above the preview sets the preview resolution (Auto, Full, Half, Third, Quarter);
+the export is always full quality.
+
+**Export formats**: H.264 (plays everywhere), H.265 (about half the size) and ProRes 422 HQ (a master for other editors, `.mov`).
+Parallel rendering and the work area work with all of them.
 
 ### Edit like a TikTok editor
 

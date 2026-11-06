@@ -66,17 +66,18 @@ class CaptionsPanel(QWidget):
         # --- 2: look
         look = Section("2 · Look", label_width=96)
         self.presets = textstyles.looks(session.project)
-        shown = {n: self.presets[n] for n in ("Phonk", "Red alert", "Neon glow", "Ice", "Clean") if n in self.presets}
+        shown = {n: self.presets[n] for n in ("Subtitle", "Minimal", "Editorial", "Phonk", "Neon glow") if n in self.presets}
         self.look = QComboBox()  # the chosen look; the pictures below set it
         self.look.addItems(self.presets)
+        self.look.setCurrentText("Subtitle")
         self.look.hide()
         self.look_grid = LookGrid(shown, "WORD", 5, 50, names=False)
         self.look_grid.picked.connect(self._look_picked)
-        self.look_name = muted("Phonk")
+        self.look_name = muted("Subtitle")
         self.look_name.setStyleSheet("font-size: 11.5px;")
         look.body.addWidget(self.look_grid)
         look.body.addWidget(self.look_name)
-        self.look_grid.set_current("Phonk")
+        self.look_grid.set_current("Subtitle")
         self.words = NumberField(1, 10, 1, 0)
         look.row("Words at once", self.words)
         self.punctuation = QCheckBox("Remove punctuation")

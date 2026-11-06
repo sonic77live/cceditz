@@ -138,7 +138,7 @@ class NewPanelTests(unittest.TestCase):
         texts = [c for c in s.project.clips() if c.type == "text"]
         self.assertEqual([c.text for c in sorted(texts, key=lambda c: c.start)], ["never", "gonna", "give", "you", "up"])
         self.assertTrue(panel.remove.isEnabled())
-        self.assertTrue(all(c.style.anim == "Pop" for c in texts))  # the Phonk look animates the letters
+        self.assertTrue(all(c.style.bg_color == "#000000" for c in texts))  # the default look is the clean subtitle plate
 
         # editing one caption in the effect controls restyles them all
         editor.right_tabs.setCurrentIndex(1)

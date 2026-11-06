@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QButtonGroup, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
-from ..export import QUALITY, Exporter
+from ..export import CODECS, QUALITY, Exporter
 from ..frames import align_project
 from ..session import Session
 from . import theme
@@ -307,6 +307,11 @@ class ExportDialog(QDialog):
             width = round(height * project.width / project.height / 2) * 2
             self.resolution.addItem(f"{height}p  ({width} × {height})", height)
         self.resolution.setCurrentIndex(self.resolution.findData(project.height))
+        self.codec = QComboBox()
+        for name, hint in (("H.264", "H.264 \u00b7 plays everywhere (MP4)"), ("H.265", "H.265 \u00b7 half the size (MP4)"),
+                           ("ProRes", "ProRes 422 HQ \u00b7 a master for other editors (MOV)")):
+            self.codec.addItem(hint, name)
+        self.codec.currentIndexChanged.connect(self._codec_changed)
         self.quality = QComboBox()  # kept in step with the segments; not shown
         self.quality.addItems(QUALITY)
         self.quality.setCurrentText("Balanced")
@@ -335,7 +340,7 @@ class ExportDialog(QDialog):
         summary.setObjectName("muted")
         summary.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 12px;")
         head = QHBoxLayout()
-        head.addLayout(_title("Export", "Rendered with ffmpeg (H.264 + AAC) as an MP4 file."), 1)
+        head.addLayout(_title("Export", "Rendered with ffmpeg (H.264, H.265 or ProRes, with AAC sound). Only the work area is exported if you set one."), 1)
         head.addWidget(summary, 0, Qt.AlignmentFlag.AlignTop)
 
         self.status = QLabel("")
@@ -402,6 +407,7 @@ class ExportDialog(QDialog):
         options = QHBoxLayout()
         options.setSpacing(16)
         options.addLayout(_field("Resolution", self.resolution), 1)
+        options.addLayout(_field("Format", self.codec), 1)
         options.addLayout(_field("Quality", segments), 1)
 
         layout = QVBoxLayout(self)
@@ -427,15 +433,17 @@ class ExportDialog(QDialog):
             path = self.path_edit.text().strip()
         if not path:
             return
-        if not path.lower().endswith(".mp4"):
-            path += ".mp4"
+        ending = CODECS[self.codec.currentData()]
+        if not path.lower().endswith(ending):
+            path = str(Path(path).with_suffix(ending)) if Path(path).suffix.lower() in (".mp4", ".mov") else path + ending
             self.path_edit.setText(path)
         if Path(path).exists() and QMessageBox.question(self, "Export", f"{Path(path).name} already exists. Replace it?") \
                 != QMessageBox.StandardButton.Yes:
             return
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._path = path
-        self.exporter = Exporter(project, path, int(self.resolution.currentData()), self.quality.currentText())
+        self.exporter = Exporter(project, path, int(self.resolution.currentData()), self.quality.currentText(),
+                                 codec=self.codec.currentData())
         self.exporter.progress.connect(self._progress)
         self.exporter.workers_progress.connect(self._workers)
         self.exporter.finished_ok.connect(self._finished)
@@ -446,8 +454,17 @@ class ExportDialog(QDialog):
         self.status.setText("Long exports are split into segments and drawn by parallel workers.")
         self.exporter.start()
 
+    def _codec_changed(self) -> None:
+        if not hasattr(self, "path_edit"):  # (fires while the dialog is still being built)
+            return
+        ending = CODECS[self.codec.currentData()]
+        text = self.path_edit.text().strip()
+        if text and Path(text).suffix.lower() in (".mp4", ".mov"):
+            self.path_edit.setText(str(Path(text).with_suffix(ending)))
+
     def _browse(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Save video", self.path_edit.text(), "MP4 video (*.mp4)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save video", self.path_edit.text(),
+                                              "MOV video (*.mov)" if self.codec.currentData() == "ProRes" else "MP4 video (*.mp4)")
         if path:
             self.path_edit.setText(path)
 

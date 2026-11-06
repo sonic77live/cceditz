@@ -31,9 +31,19 @@ def to_image(data: bytes, width: int, height: int) -> QImage:
 PREVIEW_MAX_PIXELS = 960 * 540
 
 
-def preview_size(project: Project) -> tuple[int, int]:
-    """The preview is drawn at most about 960x540 big, whatever the shape (a vertical video is 540x960)."""
-    scale = min(1.0, (PREVIEW_MAX_PIXELS / (project.width * project.height)) ** 0.5)
+QUALITIES = ["Auto", "Full", "Half", "Third", "Quarter"]  # the preview resolution, as in After Effects
+
+
+def preview_size(project: Project, quality: str = "Auto") -> tuple[int, int]:
+    """The size the preview is drawn at. Auto: at most about 960x540 (a vertical video is 540x960). Full: the real size of the
+    composition (up to 1920x1080 pixels); Half, Third and Quarter: that fraction of the width and height."""
+    area = project.width * project.height
+    if quality == "Full":
+        scale = min(1.0, (1920 * 1080 / area) ** 0.5)
+    elif quality in ("Half", "Third", "Quarter"):
+        scale = {"Half": 0.5, "Third": 1 / 3, "Quarter": 0.25}[quality]
+    else:
+        scale = min(1.0, (PREVIEW_MAX_PIXELS / area) ** 0.5)
     return ffmpeg.even(project.width * scale), ffmpeg.even(project.height * scale)
 
 
@@ -163,13 +173,26 @@ class PreviewEngine(QObject):
         self._lock = threading.Lock()  # guards _cache and _pending, which worker threads also use
         self._project: Project | None = None
         self._size = (0, 0)
+        self.quality = "Auto"
         self.ready_count = 0  # grows whenever a new picture arrives (for caching of the rendered image)
 
     # --- rendering ----------------------------------------------------------------------------
 
+    def set_quality(self, quality: str) -> None:
+        """Another preview resolution: everything that was decoded or drawn at the old size is dropped."""
+        if quality == self.quality:
+            return
+        self.quality = quality
+        self.stop_feeds()
+        with self._lock:
+            self._cache.clear()
+            self._pending.clear()
+        self._images.clear()
+        self._last.clear()
+
     def render(self, project: Project, time: float) -> QImage:
         self._project = project
-        self._size = preview_size(project)
+        self._size = preview_size(project, self.quality)
         if self.playing:
             # Heavy effect stacks are drawn a little smaller while playing, to keep up with the clock.
             load = effects.pixel_load(project, time)
@@ -349,7 +372,9 @@ class AudioEngine(QObject):
                 buffer = self._speeds.get(clip.id)
                 if buffer is None or buffer.key != speedaudio.signature(clip, asset):
                     buffer = self._speeds[clip.id] = speedaudio.SpeedAudio(clip, asset)
-                acc += buffer.render(clip, t - clip.start, frames) * clip.volume
+                block = buffer.render(clip, t - clip.start, frames)
+                level = speedaudio.level_gain(clip, (t - clip.start) + np.arange(len(block)) / rate)
+                acc += block * (level[:, None] if isinstance(level, np.ndarray) else level) * clip.volume
                 continue
             if clip.id not in self._readers:
                 offset = max(0.0, t - clip.start)  # playing from the middle of the clip
@@ -361,10 +386,11 @@ class AudioEngine(QObject):
             data = self._readers[clip.id].read(count)
             if data:
                 samples = np.frombuffer(data, dtype=np.int16).reshape(-1, 2).astype(np.float32)
+                local = t + (head + np.arange(len(samples))) / rate - clip.start
                 if clip.fade_in > 0 or clip.fade_out > 0:
-                    local = t + (head + np.arange(len(samples))) / rate - clip.start
                     samples = samples * speedaudio.fade_gain(clip, local)[:, None]
-                acc[head : head + len(samples)] += samples * clip.volume
+                level = speedaudio.level_gain(clip, local)
+                acc[head : head + len(samples)] += samples * (level[:, None] if isinstance(level, np.ndarray) else level) * clip.volume
         for clip_id in [c for c in self._speeds if project.find_clip(c) is None]:
             del self._speeds[clip_id]  # the clip was deleted
         return np.clip(acc, -32768, 32767).astype(np.int16).tobytes()
@@ -414,6 +440,22 @@ class Player(QObject):
         if self.playing:
             self._restart(self.time)
         self.picture_changed.emit()
+
+    @property
+    def quality(self) -> str:
+        return self.engine.quality
+
+    def set_quality(self, quality: str) -> None:
+        if quality in QUALITIES and quality != self.engine.quality:
+            was_playing = self.playing
+            if was_playing:
+                self.pause()
+            self.engine.set_quality(quality)
+            self.invalidate()
+            self.time_changed.emit(self.time)
+            self.picture_changed.emit()
+            if was_playing:
+                self.play()
 
     def seek(self, time: float) -> None:
         self.time = max(0.0, time)

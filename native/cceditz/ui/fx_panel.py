@@ -28,6 +28,8 @@ class FXPanel(QWidget):
         self.session = session
         self._building = False
         self._keep_editor = False
+        self._jobs: list = []  # background downloads (kept alive until they finish)
+        self._param_rows: dict = {}  # number parameter -> (field, stopwatch, key button, prev, next) of the effect being edited
         self._selected_effect: str | None = None
 
         outer = panel_layout(self, "Effects")
@@ -289,8 +291,11 @@ class FXPanel(QWidget):
 
     def _sync_amount(self, *_args) -> None:
         effect = self._current()
-        if effect is not None and effect.keys and not self._keep_editor:
-            self._show_amount(effect)
+        if effect is not None and not self._keep_editor:
+            if effect.keys:
+                self._show_amount(effect)
+            for name in list(effect.pkeys):
+                self._show_param(effect, name)
 
     def _edit_amount(self, change) -> None:
         effect = self._current()
@@ -339,13 +344,57 @@ class FXPanel(QWidget):
         self.window_note.setVisible(effect.window in ("beats", "hits"))
         self.window_note.setText("Analyze music in the Beats tab and put it on the timeline: the effect then fires exactly "
                                  "on the frame of every " + ("beat." if effect.window == "beats" else "hit."))
+        self._param_rows = {}
         while self.params_layout.count():
             widget = self.params_layout.takeAt(0).widget()
             if widget is not None:
                 widget.deleteLater()
         for param in spec.params:
             self.params_layout.addWidget(self._param_row(effect, param))
+        if effect.type == "Remove background":
+            self.params_layout.addWidget(self._model_row(effect))
         self._building = False
+
+    def _model_row(self, effect: Effect) -> QWidget:
+        """Shows whether the AI model is on this computer, and downloads it (once) when it is not."""
+        from .. import cutout
+        from .job import Job
+
+        label = str(fx.value(effect, "model"))
+        box = QWidget()
+        column = QVBoxLayout(box)
+        column.setContentsMargins(0, 4, 0, 0)
+        column.setSpacing(6)
+        note = muted("", wrap=True)
+        column.addWidget(note)
+        megabytes = cutout.MODELS[label][1]
+        if cutout.model_ready(label):
+            note.setText(f"The {label.lower()} model is on this computer. Every frame of the clip is cut out when it is drawn "
+                         f"(the preview may be slower; the export is exact).")
+            return box
+        note.setText(f"The {label.lower()} model ({megabytes} MB) is not on this computer yet. It is downloaded once and runs locally.")
+        download = button(f"Download the {label.lower()} model", None, primary=True)
+        column.addWidget(download)
+
+        def go() -> None:
+            download.setEnabled(False)
+            job = Job(lambda report: cutout.download_model(label, report))
+            self._jobs.append(job)
+            job.progress.connect(lambda info: note.setText(f"{info[1]}  {int(info[0] * 100)} %") if isinstance(info, tuple) else None)
+            job.failed.connect(lambda message: (note.setText(message), download.setEnabled(True)))
+
+            def finished(_result) -> None:
+                from .. import effects_more
+
+                effects_more._ai_cache.clear()
+                self.session.player.invalidate()
+                self._show_editor()
+
+            job.done.connect(finished)
+            job.start()
+
+        download.clicked.connect(go)
+        return box
 
     def _param_row(self, effect: Effect, param: fx.Param) -> QWidget:
         current = fx.value(effect, param.name)
@@ -372,7 +421,58 @@ class FXPanel(QWidget):
             widget = NumberField(param.minimum, param.maximum, float(current), decimals)
             widget.valueChanged.connect(lambda v, n=param.name: self._set_param(n, v))
             layout.addWidget(widget, 1)
+            # every number can be keyframed: stopwatch, then (while animated) previous / key / next
+            watch = icon_button("\u25c7", lambda _=False, n=param.name: self._edit_param_keys(n, an.toggle_animated),
+                                "Animate this value: keyframes over the clip", 24)
+            prev = icon_button("\u25c0", lambda _=False, n=param.name: self._jump_param_key(n, -1), "Previous keyframe", 24)
+            key = icon_button("\u25c7", lambda _=False, n=param.name: self._edit_param_keys(n, an.toggle_key), "Keyframe at the playhead", 24)
+            nxt = icon_button("\u25b6", lambda _=False, n=param.name: self._jump_param_key(n, 1), "Next keyframe", 24)
+            for b in (watch, prev, key, nxt):
+                layout.addWidget(b)
+            self._param_rows[param.name] = (widget, watch, key, prev, nxt)
+            self._show_param(effect, param.name)
         return row
+
+    def _param_prop(self, effect: Effect, name: str) -> Prop:
+        return Prop(float(fx.value(effect, name)), effect.pkeys.get(name, []))
+
+    def _show_param(self, effect: Effect, name: str) -> None:
+        row = self._param_rows.get(name)
+        if row is None:
+            return
+        widget, watch, key, prev, nxt = row
+        prop, local = self._param_prop(effect, name), self._local()
+        animated = bool(prop.keys)
+        was, self._building = self._building, True
+        widget.setValue(an.value_at(prop, local))
+        self._building = was
+        watch.setText("\u25c6" if animated else "\u25c7")
+        key.setText("\u25c6" if an.key_at(prop, local) else "\u25c7")
+        for b in (prev, key, nxt):
+            b.setVisible(animated)
+        prev.setEnabled(an.neighbour_key(prop, local, -1) is not None)
+        nxt.setEnabled(an.neighbour_key(prop, local, 1) is not None)
+
+    def _edit_param_keys(self, name: str, change) -> None:
+        effect = self._current()
+        if effect is None:
+            return
+        prop = self._param_prop(effect, name)
+        change(prop, self._local())
+        effect.params[name] = prop.value
+        if prop.keys:
+            effect.pkeys[name] = prop.keys
+        else:
+            effect.pkeys.pop(name, None)
+        self._commit()
+
+    def _jump_param_key(self, name: str, direction: int) -> None:
+        effect, clip = self._current(), self._clip()
+        if effect is None or clip is None:
+            return
+        key = an.neighbour_key(self._param_prop(effect, name), self._local(), direction)
+        if key is not None:
+            self.session.player.seek(clip.start + key.time)
 
     # --- editing --------------------------------------------------------------------------------------------------------
 
@@ -400,8 +500,14 @@ class FXPanel(QWidget):
         effect = self._current()
         if effect is None or self._building:
             return
-        effect.params[name] = value
-        self._commit(f"{effect.id}:{name}", rebuild=False)
+        if name in effect.pkeys and effect.pkeys[name]:  # an animated value: the change becomes a keyframe at the playhead
+            prop = self._param_prop(effect, name)
+            an.set_value(prop, self._local(), float(value))
+            effect.pkeys[name] = prop.keys
+            effect.params[name] = prop.value
+        else:
+            effect.params[name] = value
+        self._commit(f"{effect.id}:{name}", rebuild=effect.type == "Remove background" and name == "model")
 
     def _row_changed(self, _row: int) -> None:
         if not self._building:

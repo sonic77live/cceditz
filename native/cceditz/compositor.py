@@ -12,10 +12,10 @@ from __future__ import annotations
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QTransform
 
-from . import effects, textfx
+from . import effects, masks, shapes, textfx
 from .animation import value_at
 from .model import Clip, Project
 
@@ -26,7 +26,9 @@ CM = QPainter.CompositionMode
 BLEND_MODES = {"normal": None, "add": CM.CompositionMode_Plus, "screen": CM.CompositionMode_Screen,
                "multiply": CM.CompositionMode_Multiply, "overlay": CM.CompositionMode_Overlay,
                "lighten": CM.CompositionMode_Lighten, "darken": CM.CompositionMode_Darken,
-               "difference": CM.CompositionMode_Difference}
+               "difference": CM.CompositionMode_Difference, "soft light": CM.CompositionMode_SoftLight,
+               "hard light": CM.CompositionMode_HardLight, "color dodge": CM.CompositionMode_ColorDodge,
+               "color burn": CM.CompositionMode_ColorBurn, "exclusion": CM.CompositionMode_Exclusion}
 FIT_MODES = ["fit", "fill", "stretch", "blur"]
 
 
@@ -163,6 +165,10 @@ def _layer_image(clip: Clip, local: float, ctx: effects.Context, k: float, frame
             part = effects.view(frame).astype(np.uint16)
             total = part if total is None else total + part
         layer = effects.to_image((total // len(transforms)).astype(np.uint8))
+    if masks.active(clip):  # masks come before the effects, as in After Effects
+        factor = masks.mask_alpha(clip, local, transforms[len(transforms) // 2], width, height, k)
+        a = effects.view(layer).copy()
+        layer = effects.to_image((a.astype(np.float32) * factor[..., None]).astype(np.uint8))
     if effects.has_pixel_effects(clip.effects):
         layer = effects.apply_pixel(layer, clip.effects, ctx, clip, local)
     return layer
@@ -197,7 +203,7 @@ def _layer(canvas: QImage, clip: Clip, local: float, ctx: effects.Context, k: fl
         matte_image = _layer_image(matte, mlocal, ctx, k, frame_for, project)
         matte_opacity = min(1.0, max(0.0, value_at(matte.transform.opacity, mlocal) / 100))
 
-    if not pixel_effects and blend is None and clip.motion_blur <= 0.5 and matte_image is None:  # the simple case
+    if not pixel_effects and blend is None and clip.motion_blur <= 0.5 and matte_image is None and not masks.active(clip):  # the simple case
         dx, dy, scale, rotation = effects.geometry(clip.effects, ctx, clip, local)
         transform = layer_transform(width, height, k, clip, local, dx, dy, scale, rotation, project)
         p = QPainter(canvas)
@@ -225,13 +231,35 @@ def _layer(canvas: QImage, clip: Clip, local: float, ctx: effects.Context, k: fl
 def _content(p: QPainter, clip: Clip, local: float, ctx: effects.Context, k: float, frame_for: FrameFor) -> None:
     width, height = ctx.width, ctx.height
     if clip.type == "solid":
-        p.fillRect(QRectF(-width / 2, -height / 2, width, height), QColor(clip.color))
+        p.fillRect(QRectF(-width / 2, -height / 2, width, height), _solid_brush(clip, width, height))
+    elif clip.type == "shape":
+        shapes.draw(p, clip, local, k)
     elif clip.type == "text":
         textfx.draw_text(p, width, k, clip, local, ctx)
     else:
         picture = frame_for(clip, local)
         if picture is not None and not picture.isNull():
             _draw_picture(p, picture, width, height, clip.fit)
+
+
+def _solid_brush(clip: Clip, width: int, height: int):
+    """The fill of a solid: flat, or a two-color linear / radial gradient across the frame."""
+    from PySide6.QtGui import QBrush, QLinearGradient, QRadialGradient
+
+    if clip.gradient == "none" or not clip.color2:
+        return QColor(clip.color)
+    if clip.gradient == "radial":
+        g = QRadialGradient(0, 0, max(width, height) * 0.7)
+    else:
+        import math
+
+        a = math.radians(clip.gradient_angle)
+        d = QPointF(math.cos(a), math.sin(a))
+        reach = (abs(width * d.x()) + abs(height * d.y())) / 2
+        g = QLinearGradient(-d * reach, d * reach)
+    g.setColorAt(0.0, QColor(clip.color))
+    g.setColorAt(1.0, QColor(clip.color2))
+    return QBrush(g)
 
 
 def _draw_picture(p: QPainter, picture: QImage, width: int, height: int, fit: str) -> None:
@@ -270,6 +298,12 @@ def _adjust(canvas: QImage, clip: Clip, local: float, ctx: effects.Context, k: f
         p.end()
     if effects.has_pixel_effects(clip.effects):
         result = effects.apply_pixel(result, clip.effects, ctx, clip, local).convertToFormat(QImage.Format.Format_RGB32)
+    if masks.active(clip):
+        factor = masks.mask_alpha(clip, local, layer_transform(width, height, k, clip, local, project=ctx.project), width, height, k)
+        before = effects.view(canvas.convertToFormat(effects.PREMULTIPLIED)).astype(np.float32)
+        after = effects.view(effects.to_premultiplied(result)).astype(np.float32)
+        blended = before + (after - before) * factor[..., None]
+        result = effects.to_image(blended.astype(np.uint8))
     if opacity < 0.999:
         mixed = canvas.copy()
         p = QPainter(mixed)

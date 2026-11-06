@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QInputDialog, QLa
 
 from .. import animation as an
 from .. import edit_ops as ops
-from .. import fxlooks, remap
+from .. import fxlooks, remap, shapes
 from ..waveform import CACHE as WAVEFORMS, PEAKS_PER_SECOND
 import numpy as np
 from ..frames import snap_to_frame, timecode
@@ -24,7 +24,8 @@ from .. import stills
 
 ASSET_MIME = "application/x-cceditz-asset"
 
-RULER_H = 28
+BEAT_STRIP = 14   # the top of the ruler: one thin row for each kind of mark of the music
+RULER_H = 28 + BEAT_STRIP
 LANE_H = 40
 GAP = 4
 KEY_ROW_H = 24
@@ -231,7 +232,7 @@ class TimelineCanvas(QWidget):
         if not counts:
             return f"Lane {lane + 1}", theme.LINE_STRONG
         kind = max(counts, key=counts.get)
-        names = {"video": "Video", "audio": "Music", "image": "Image", "text": "Text", "adjust": "Adjust", "solid": "Solid", "null": "Null"}
+        names = {"video": "Video", "audio": "Music", "image": "Image", "text": "Text", "adjust": "Adjust", "solid": "Solid", "null": "Null", "shape": "Shape"}
         return names.get(kind, kind.title()), KIND_COLORS.get(kind, theme.LINE_STRONG)
 
     def _paint_gutter(self, p: QPainter) -> None:
@@ -269,7 +270,7 @@ class TimelineCanvas(QWidget):
 
     def _paint_clip(self, p: QPainter, fm: QFontMetrics, clip: Clip, lane: int, selected: bool) -> None:
         asset = self.project.asset(clip.asset_id) if clip.type == "media" else None
-        if clip.type == "solid":
+        if clip.type in ("solid", "shape"):
             color = QColor(clip.color)
         else:
             color = QColor(KIND_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else ""), "#6b7280"))
@@ -299,7 +300,7 @@ class TimelineCanvas(QWidget):
             p.drawRoundedRect(body.adjusted(1, 1, -1, -1), 5, 5)
         if clip.type == "text":
             name = "T  " + (clip.name or clip.text.replace("\n", " "))
-        elif clip.type in ("solid", "adjust", "null"):
+        elif clip.type in ("solid", "adjust", "null", "shape"):
             name = ops.clip_label(self.project, clip)
         else:
             name = ops.clip_label(self.project, clip)
@@ -399,7 +400,7 @@ class TimelineCanvas(QWidget):
             sec = n * step
             label = f"{sec // 60}:{sec % 60:02d}"
             p.setPen(QColor(theme.LINE_STRONG))
-            p.drawLine(QPointF(x, 0), QPointF(x, RULER_H))
+            p.drawLine(QPointF(x, BEAT_STRIP), QPointF(x, RULER_H))
             p.setPen(QColor(theme.MUTED))
             small = p.font()
             small.setFamily(theme.MONO_FONT)
@@ -437,15 +438,23 @@ class TimelineCanvas(QWidget):
                 p.drawPolygon(QPolygonF([QPointF(x - 5, 0), QPointF(x + 5, 0), QPointF(x, 9)]))
 
     def _paint_beat_ticks(self, p: QPainter) -> None:
-        """Small marks along the bottom of the ruler: beats (yellow), and the kicks (red) and snares (blue) above them."""
-        for kind, color, top in (("beats", theme.BEAT, 5), ("kicks", theme.DANGER, 10), ("snares", "#4cc9ff", 15)):
+        """Small marks along the bottom of the ruler: the beats. Above them, a thin row for each other kind of mark."""
+        beats = ops.project_beats(self.project)
+        if len(beats):
+            xs = self._offset() + beats * self.pps - self.scroll_x
+            p.setPen(QPen(QColor(theme.BEAT), 1))
+            for x in xs[(xs > 0) & (xs < self.width())]:
+                p.drawLine(QPointF(x, RULER_H - 5), QPointF(x, RULER_H - 1))
+        for row, (kind, color) in enumerate((("hits", "#7b8099"), ("accents", "#ff9f43"), ("bars", "#ffffff"),
+                                             ("parts", "#b36bff"), ("breaks", theme.DANGER))):
             marks = ops.project_beats(self.project, kind)
             if not len(marks):
                 continue
             xs = self._offset() + marks * self.pps - self.scroll_x
             p.setPen(QPen(QColor(color), 1))
+            y = 1 + row * 3
             for x in xs[(xs > 0) & (xs < self.width())]:
-                p.drawLine(QPointF(x, RULER_H - top), QPointF(x, RULER_H - top + 4))
+                p.drawLine(QPointF(x, y), QPointF(x, y + 2))
 
     def _paint_playhead(self, p: QPainter) -> None:
         x = self.x_of(self.playhead)
@@ -715,6 +724,12 @@ class TimelineCanvas(QWidget):
 
     def add_adjustment(self) -> None:
         clip = fxlooks.add_adjustment(self.project, self.playhead, max(1.0, min(5.0, self.project.duration() or 5.0)))
+        if clip:
+            self.session.select(clip.id)
+            self.session.commit()
+
+    def add_shape(self, kind: str) -> None:
+        clip = ops.add_shape(self.project, self.playhead, kind)
         if clip:
             self.session.select(clip.id)
             self.session.commit()
@@ -996,6 +1011,17 @@ class TimelinePanel(QWidget):
         bar.addWidget(button("+ Solid", self.canvas.add_solid, "Add a solid color at the playhead"))
         bar.addWidget(button("+ Text", self.canvas.add_text, "Add a text clip at the playhead"))
         bar.addWidget(button("+ Adjust", self.canvas.add_adjustment, "Add an adjustment layer: its effects apply to everything below it"))
+        shape = QToolButton()
+        shape.setText("+ Shape  \u25be")
+        shape.setObjectName("menuButton")
+        shape.setToolTip("Add a vector shape layer: rectangle, ellipse, line, polygon or star")
+        shape.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        shape.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        shape_menu = QMenu(shape)
+        for kind, label in shapes.KINDS:
+            shape_menu.addAction(label).triggered.connect(lambda _=False, k=kind: self.canvas.add_shape(k))
+        shape.setMenu(shape_menu)
+        bar.addWidget(shape)
         bar.addWidget(button("+ Null", self.canvas.add_null, "Add a null object: an invisible layer. Make other layers its children "
                                                               "(Clip tab → Layer controls → Parent) and move, rotate or scale them together"))
         still = QToolButton()
@@ -1036,7 +1062,7 @@ class TimelinePanel(QWidget):
         more_menu.addSeparator()
         for label, spec in an.BEZIER_PRESETS.items():
             more_menu.addAction(label).triggered.connect(lambda _=False, s=spec: self.canvas.set_ease(s))
-        more_menu.addAction("Custom curve…").triggered.connect(self._custom_curve)
+        more_menu.addAction("Curve editor…").triggered.connect(self._custom_curve)
         more.setMenu(more_menu)
         self.key_buttons.append(more)
         for b in self.key_buttons:
@@ -1087,18 +1113,17 @@ class TimelinePanel(QWidget):
         self._keys_selected(0)
 
     def _custom_curve(self) -> None:
-        text, ok = QInputDialog.getText(self, "Custom easing curve",
-                                        "Four numbers like CSS cubic-bezier(x1, y1, x2, y2).\nx between 0 and 1; y can go past 0..1 "
-                                        "for overshoot.\n0.25 0.1 0.25 1 = smooth, 0.9 0 0.1 1 = whip, 0.3 1.6 0.5 1 = overshoot:",
-                                        text="0.9 0 0.1 1")
-        if not ok:
-            return
-        try:
-            x1, y1, x2, y2 = (float(v) for v in text.replace(",", " ").split())
-        except ValueError:
-            QMessageBox.information(self, "Custom curve", "Please enter four numbers, for example: 0.9 0 0.1 1")
-            return
-        self.canvas.set_ease(an.bezier_spec(x1, y1, x2, y2))
+        """The visual curve editor: drag two handles, see a dot move with the curve, apply it to the selected keyframes."""
+        from .curve_editor import CurveEditor
+
+        clip = self.session.selected_clip
+        current = "ease"
+        if clip is not None:
+            chosen = [k for _, k in an.all_keys(clip.transform) if k.id in self.canvas.selected_keys]
+            current = chosen[0].ease if chosen else "ease"
+        spec = CurveEditor.ask(self, current)
+        if spec:
+            self.canvas.set_ease(spec)
 
     def _keys_toggled(self, on: bool) -> None:
         self.canvas.show_keys = on

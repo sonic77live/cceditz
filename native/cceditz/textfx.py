@@ -18,7 +18,8 @@ from . import effects
 from .effects import _hash
 from .model import Clip, Effect, TextStyle
 
-INTROS = ["None", "Typewriter", "Pop", "Rise", "Drop", "Spin", "Bounce", "Zoom out", "Flip", "Slide", "Fade", "Glitch"]
+INTROS = ["None", "Fade", "Line reveal", "Wipe", "Track in", "Rise", "Typewriter", "Pop", "Drop", "Spin", "Bounce", "Zoom out", "Flip",
+          "Slide", "Glitch"]
 LOOPS = ["None", "Wave", "Jitter", "Glitch", "Flicker", "Float", "Pulse", "Shake"]
 GRADIENTS = ["solid", "gradient", "chrome"]
 
@@ -84,7 +85,11 @@ def make_font(style: TextStyle, k: float) -> QFont:
     font = QFont(style.font)
     font.setPixelSize(max(1, round(style.size * k)))
     font.setBold(style.bold)
+    if style.weight:
+        font.setWeight(QFont.Weight(max(1, min(1000, int(style.weight)))))
     font.setItalic(style.italic)
+    if style.word_spacing:
+        font.setWordSpacing(style.word_spacing * k)
     if style.letter_spacing:
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, style.letter_spacing * k)
     return font
@@ -103,7 +108,8 @@ def layout(clip: Clip, width: float, k: float) -> list[Glyph]:
     font = make_font(style, k)
     metrics = QFontMetricsF(font)
     text = clip.text.upper() if style.uppercase else clip.text
-    lines = _wrap(text, metrics, width * 0.92)
+    lines = _wrap(text, metrics, style.box_width * k if style.box_width > 0 else width * 0.92)
+    widest = max((metrics.horizontalAdvance(line) for line in lines), default=0.0)
     step = metrics.lineSpacing() * style.line_height
     top = -step * len(lines) / 2 + metrics.ascent()
     glyphs: list[Glyph] = []
@@ -115,7 +121,8 @@ def layout(clip: Clip, width: float, k: float) -> list[Glyph]:
             if ch == " ":
                 word += 1
                 continue
-            x = metrics.horizontalAdvance(line[:ci]) - line_width / 2
+            origin = {"left": -widest / 2, "right": widest / 2 - line_width}.get(style.align, -line_width / 2)
+            x = metrics.horizontalAdvance(line[:ci]) + origin
             path = QPainterPath()
             path.addText(QPointF(x, baseline), font, ch)
             center = QPointF(x + metrics.horizontalAdvance(ch) / 2, baseline - metrics.ascent() * 0.35)
@@ -139,10 +146,12 @@ class State:
     sy: float = 1.0
     rot: float = 0.0  # degrees
     op: float = 1.0
+    reveal: bool = False  # the letter is only seen inside the band of its line (letters rise out of an invisible slot)
+    wipe: float = -1.0    # 0..1: how much of the line has been uncovered from the left (-1 = no wipe)
 
     def identity(self) -> bool:
         return (abs(self.dx) < 1e-6 and abs(self.dy) < 1e-6 and abs(self.sx - 1) < 1e-6 and abs(self.sy - 1) < 1e-6
-                and abs(self.rot) < 1e-6 and abs(self.op - 1) < 1e-6)
+                and abs(self.rot) < 1e-6 and abs(self.op - 1) < 1e-6 and not self.reveal and self.wipe < 0)
 
 
 def _intro(name: str, p: float, size: float, seed: int, frame: int, started: bool) -> State:
@@ -175,7 +184,14 @@ def _intro(name: str, p: float, size: float, seed: int, frame: int, started: boo
         s.dx = -(1 - ease_out_cubic(p)) * size * 2.0
         s.op = p
     elif name == "Fade":
-        s.op = p
+        s.op = ease_out_cubic(p)
+    elif name == "Line reveal":  # clean: each line slides up out of an invisible slot
+        s.reveal = True
+        s.dy = (1 - ease_out_cubic(p)) * size * 1.15
+    elif name == "Wipe":  # clean: each line is uncovered from the left
+        s.wipe = ease_out_cubic(p)
+    elif name == "Track in":  # clean: the letters start far apart, settle together and fade in (see `states`)
+        s.op = ease_out_cubic(p)
     elif name == "Glitch":
         if p < 1.0:
             flicker = _hash(seed, frame, 1)
@@ -220,6 +236,8 @@ def states(clip: Clip, glyphs: list[Glyph], local: float, ctx: "effects.Context"
     counts = {"char": max(1, len(glyphs)), "word": max(1, max((g.word for g in glyphs), default=0) + 1),
               "line": max(1, max((g.line for g in glyphs), default=0) + 1)}
     unit = style.anim_by if style.anim_by in counts else "char"
+    if style.anim == "Wipe":
+        unit = "line"
     kick = 0.0
     if style.beat != "off":
         kick = effects.envelope(Effect("beat", window=style.beat, length=0.2), ctx, clip, local)
@@ -235,6 +253,8 @@ def states(clip: Clip, glyphs: list[Glyph], local: float, ctx: "effects.Context"
                 remaining = clip.duration - local - (counts[unit] - 1 - index) * style.anim_stagger
                 p = min(p, _clamp(remaining / span))
             st = _intro(style.anim, p, size, seed + index, ctx.frame, began >= 0)
+            if style.anim == "Track in":
+                st.dx = g.center.x() * (1 - ease_out_cubic(p)) * 0.55
         if style.loop != "None":
             loop = _loop(style.loop, style.loop_amount, local, g.char, counts["char"], size, seed, ctx.frame)
             st.dx, st.dy, st.rot = st.dx + loop.dx, st.dy + loop.dy, st.rot + loop.rot
@@ -286,15 +306,22 @@ def draw_text(painter: QPainter, width: float, k: float, clip: Clip, local: floa
         return
     animation = states(clip, glyphs, local, ctx, k)
     block = QRectF()
+    bands: dict[int, QRectF] = {}  # the area of every line (letters that "reveal" are only seen inside it)
     for g in glyphs:
-        block = block.united(g.path.boundingRect())
+        rect = g.path.boundingRect()
+        block = block.united(rect)
+        bands[g.line] = bands[g.line].united(rect) if g.line in bands else QRectF(rect)
+    pad = style.size * k * 0.12
+    for line, rect in bands.items():
+        bands[line] = rect.adjusted(-pad, -pad * 1.6, pad, pad * 1.6)
     if all(s.identity() for s in animation):  # nothing moves: one path is much cheaper
         whole = QPainterPath()
         for g in glyphs:
             whole.addPath(g.path)
-        items = [(whole, QPointF(0, 0), State())]
+        items = [(whole, QPointF(0, 0), State(), 0)]
     else:
-        items = [(g.path, g.center, s) for g, s in zip(glyphs, animation)]
+        items = [(g.path, g.center, s, g.line) for g, s in zip(glyphs, animation)]
+    lead = max((s.op for s in animation), default=1.0)  # boxes and rules fade in with the first letter
 
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -302,16 +329,44 @@ def draw_text(painter: QPainter, width: float, k: float, clip: Clip, local: floa
         painter.shear(-math.tan(math.radians(style.skew)), 0)
     base_opacity = painter.opacity()
 
-    def each(draw) -> None:
-        for path, center, st in items:
+    def each(draw, mult: float = 1.0) -> None:
+        for path, center, st, line in items:
             painter.save()
-            painter.setOpacity(base_opacity * max(0.0, min(1.0, st.op)))
+            painter.setOpacity(base_opacity * max(0.0, min(1.0, st.op)) * mult)
+            band = bands.get(line)
+            if band is not None and st.reveal:
+                painter.setClipRect(band, Qt.ClipOperation.IntersectClip)
+            elif band is not None and st.wipe >= 0:
+                painter.setClipRect(QRectF(band.left(), band.top(), band.width() * st.wipe, band.height()), Qt.ClipOperation.IntersectClip)
             painter.translate(center.x() + st.dx, center.y() + st.dy)
             painter.rotate(st.rot)
             painter.scale(st.sx, st.sy)
             painter.translate(-center.x(), -center.y())
             draw(path)
             painter.restore()
+
+    if style.bg_color:  # a box behind the text, like a subtitle plate
+        plate = QColor(style.bg_color)
+        plate.setAlphaF(max(0.0, min(1.0, style.bg_opacity / 100)) * max(0.0, min(1.0, lead)))
+        box = block.adjusted(-style.bg_pad * k, -style.bg_pad * k * 0.6, style.bg_pad * k, style.bg_pad * k * 0.6)
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(plate)
+        painter.drawRoundedRect(box, style.bg_radius * k, style.bg_radius * k)
+        painter.restore()
+    if style.rule != "none":  # thin rules above and / or below
+        rule_color = QColor(style.rule_color or style.color)
+        rule_color.setAlphaF(max(0.0, min(1.0, lead)))
+        thick = max(1.0, style.size * k * 0.03)
+        gap = style.size * k * 0.42
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(rule_color)
+        if style.rule in ("above", "both"):
+            painter.drawRect(QRectF(block.left(), block.top() - gap - thick, block.width(), thick))
+        if style.rule in ("below", "both"):
+            painter.drawRect(QRectF(block.left(), block.bottom() + gap, block.width(), thick))
+        painter.restore()
 
     stroke = style.stroke_width * k
     stroke2 = stroke + style.outline2_width * k
@@ -351,5 +406,5 @@ def draw_text(painter: QPainter, width: float, k: float, clip: Clip, local: floa
     if stroke > 0:
         each(lambda path: painter.strokePath(path, _pen(style.stroke_color, stroke * 2)))
     brush = _fill_brush(style, block)
-    each(lambda path: painter.fillPath(path, brush))
+    each(lambda path: painter.fillPath(path, brush), max(0.0, min(1.0, style.fill_opacity / 100)))
     painter.restore()

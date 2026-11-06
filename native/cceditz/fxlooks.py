@@ -12,6 +12,28 @@ E = new_effect
 
 def _look(name: str) -> list[Effect]:
     return {
+        # --- grades and finishing, built from the pro effects (Levels, Curves, Color balance, Bloom, Dust, ...)
+        "Teal & orange": [E("Color balance", shadows="#2f8a9c", midtones="#808080", highlights="#f0a468"),
+                          E("Curves", shadows=-10, highlights=10), E("Vibrance", amount=35), E("Vignette", amount=30),
+                          E("Film grain", amount=12)],
+        "Clean grade": [E("Curves", shadows=-6, highlights=6), E("Vibrance", amount=28), E("Sharpen", amount=22), E("Bloom", amount=14, radius=35)],
+        "Film emulation": [E("Levels", in_black=4, out_black=14, gamma=1.05), E("Color balance", shadows="#5e7a86", midtones="#808080",
+                                                                                 highlights="#f4c690"),
+                           E("Bloom", amount=28, radius=55, color="#ffb070"), E("Dust & scratches", amount=45, amount_dust=40),
+                           E("Film grain", amount=26), E("Vignette", amount=30)],
+        "Moody": [E("Curves", blacks=-10, shadows=-22, highlights=-6), E("Color balance", shadows="#27506a", midtones="#808080",
+                                                                          highlights="#c9b79a"),
+                  E("Vignette", amount=65), E("Film grain", amount=14)],
+        "Bleach bypass": [E("Color grade", saturation=-48, contrast=36, brightness=-3), E("Curves", shadows=-14, highlights=14),
+                          E("Film grain", amount=22)],
+        "Soft diffusion": [E("Bloom", amount=60, radius=70), E("Curves", blacks=14, shadows=0, highlights=-4), E("Vibrance", amount=20)],
+        "Fog": [E("Fractal noise", amount=26, scale=3, contrast=30, evolution=0.6, mode="Screen"), E("Bloom", amount=24, radius=50),
+                E("Color grade", saturation=-10, contrast=-8)],
+        "Lens glow": [E("Lens flare", amount=55, x=76, y=24), E("Anamorphic streaks", amount=40), E("Bloom", amount=30, radius=45)],
+        "Light leaks": [E("Film burn", amount=55, window="beats", length=0.5), E("Light leak", amount=30), E("Dust & scratches", amount=35)],
+        "Camcorder 2004": [E("Camcorder"), E("VHS", amount=30), E("Lens aberration", amount=35), E("Scanlines", amount=30)],
+        "Halftone print": [E("Halftone", amount=100, dot_size=12)],
+        "Soft frame": [E("Border", inset=4, thickness=3), E("Vignette", amount=25)],
         "Phonk drift": [E("Zoom", amount=45, window="beats", length=0.22), E("Shake", amount=35, window="beats", length=0.3),
                         E("RGB split", amount=55, window="hits", length=0.18), E("Flash", amount=16, window="beats", length=0.08),
                         E("Color grade", contrast=30, saturation=-25, temperature=10, brightness=-4),
@@ -37,7 +59,8 @@ def _look(name: str) -> list[Effect]:
     }[name]
 
 
-LOOKS = ["Phonk drift", "Ronaldo / sports", "Movie trailer", "Warm cinematic", "VHS tape", "Glitch hits", "Neon night",
+LOOKS = ["Teal & orange", "Clean grade", "Film emulation", "Moody", "Bleach bypass", "Soft diffusion", "Fog", "Lens glow",
+         "Light leaks", "Camcorder 2004", "Halftone print", "Soft frame", "Phonk drift", "Ronaldo / sports", "Movie trailer", "Warm cinematic", "VHS tape", "Glitch hits", "Neon night",
          "Black & white drama", "Dream", "Bass drop"]
 
 
@@ -47,6 +70,13 @@ def look(name: str) -> list[Effect]:
 
 def _transition(name: str) -> list[Effect]:
     return {
+        # --- clean transitions: wipes (they animate the Amount), blur and light
+        "Wipe right": [E("Linear wipe", amount=100, length=0.5, angle=0, feather=14)],
+        "Wipe down": [E("Linear wipe", amount=100, length=0.5, angle=90, feather=14)],
+        "Iris": [E("Iris wipe", amount=100, length=0.55, shape="Circle", feather=6)],
+        "Clock": [E("Radial wipe", amount=100, length=0.6, start_angle=270, feather=6)],
+        "Blur in": [E("Gaussian blur", amount=90, length=0.4, size=40)],
+        "Film burn": [E("Film burn", amount=100, length=0.6), E("Flash", amount=25, length=0.15)],
         "Zoom whip": [E("Zoom blur", amount=90, length=0.3), E("Zoom", amount=70, length=0.3), E("Flash", amount=35, length=0.12)],
         "Spin whip": [E("Spin", amount=55, length=0.3), E("Motion blur", amount=70, length=0.3), E("Zoom", amount=25, length=0.3)],
         "Glitch": [E("Glitch", amount=90, length=0.3), E("RGB split", amount=80, length=0.3), E("Twitch", amount=50, length=0.3)],
@@ -59,7 +89,7 @@ def _transition(name: str) -> list[Effect]:
     }[name]
 
 
-TRANSITIONS = ["Zoom whip", "Spin whip", "Glitch", "Shake", "Slide", "Flash cut", "Blur", "Pixelate", "Shockwave"]
+TRANSITIONS = ["Wipe right", "Wipe down", "Iris", "Clock", "Blur in", "Film burn", "Zoom whip", "Spin whip", "Glitch", "Shake", "Slide", "Flash cut", "Blur", "Pixelate", "Shockwave"]
 
 
 def apply_look(clip: Clip, name: str, replace: bool = True) -> None:

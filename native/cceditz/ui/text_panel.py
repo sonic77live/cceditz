@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QCheckBox, QComboBox, QFontComboBox, QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
 from .. import textfx, textstyles
@@ -66,6 +66,24 @@ class TextPanel(QWidget):
         holder.setLayout(pair)
         pair.setContentsMargins(0, 0, 0, 0)
         font.body.addWidget(holder)
+        # clean fonts at hand (only the ones this computer has), and a weight
+        installed = set(QFontDatabase.families())
+        quick = [f for f in ("Segoe UI", "Bahnschrift", "Arial", "Helvetica", "Georgia", "Times New Roman", "Cambria", "Consolas",
+                             "Trebuchet MS", "Century Gothic", "Franklin Gothic Medium", "Calibri", "Verdana", "Impact") if f in installed]
+        self.quick_font = QComboBox()
+        self.quick_font.addItem("Clean fonts…", "")
+        for family in quick:
+            self.quick_font.addItem(family, family)
+        self.quick_font.activated.connect(lambda _: self._style("font", self.quick_font.currentData()) if self.quick_font.currentData() else None)
+        self.weight_box = QComboBox()
+        for value, label in ((0, "Regular"), (100, "Thin"), (200, "Extra light"), (300, "Light"), (400, "Normal"), (500, "Medium"),
+                             (600, "Semibold"), (700, "Bold"), (800, "Extra bold"), (900, "Black")):
+            self.weight_box.addItem(label, value)
+        self.weight_box.activated.connect(lambda _: self._style("weight", int(self.weight_box.currentData())))
+        self._fields["weight"] = ("combo", self.weight_box)
+        font.row("Quick font", self.quick_font)
+        font.row("Weight", self.weight_box)
+        font.row("Align", self._seg("align", ["left", "center", "right"]))
         flags = QHBoxLayout()
         flags_widget = QWidget()
         flags_widget.setLayout(flags)
@@ -99,6 +117,7 @@ class TextPanel(QWidget):
         swatch_box.setLayout(swatches)
         swatches.setContentsMargins(0, 0, 0, 0)
         fill.body.addWidget(swatch_box)
+        fill.row("Fill opacity", self._num("fill_opacity", 0, 100, 0, " %"))
         column.addWidget(fill)
 
         # --- outline, glow, 3D
@@ -141,6 +160,18 @@ class TextPanel(QWidget):
         more.row("Gradient angle", self._num("gradient_angle", 0, 360, 0, "°"))
         more.row("Glow strength", self._num("glow_strength", 0, 100, 0, " %"))
         more.body.addWidget(self._check("shadow", "Drop shadow"))
+        more.row("Word space", self._num("word_spacing", -20, 300, 0, ""))
+        more.row("Box width", self._num("box_width", 0, 8000, 0, " px", slider=False))
+        more.row("Rules", self._seg("rule", ["none", "above", "below", "both"]))
+        rule_color = self._color("rule_color", "Rule color (empty = the text color)", True)
+        rule_color.setFixedSize(22, 22)
+        more.row("Rule color", rule_color, False)
+        plate = self._color("bg_color", "Box color behind the text (empty = none)", True)
+        plate.setFixedSize(22, 22)
+        more.row("Box behind", plate, False)
+        more.row("Box opacity", self._num("bg_opacity", 0, 100, 0, " %"))
+        more.row("Box padding", self._num("bg_pad", 0, 400, 0, ""))
+        more.row("Box corners", self._num("bg_radius", 0, 200, 0, ""))
         more.row("Takes", self._num("anim_time", 0.05, 3, 2, " s", 0.05))
         more.row("Delay", self._num("anim_stagger", 0, 0.5, 2, " s", 0.01))
         more.row("Motion amount", self._num("loop_amount", 0, 100, 0, " %"))
@@ -228,6 +259,8 @@ class TextPanel(QWidget):
                     widget.setChecked(bool(value))
                 elif kind == "chips":
                     widget.set_current(None if value == "None" else str(value))
+                elif kind == "combo":
+                    widget.setCurrentIndex(max(0, widget.findData(int(value))))
                 elif kind == "font" and widget.currentFont().family() != value:
                     widget.setCurrentFont(QFont(value))
                 widget.blockSignals(False)

@@ -55,5 +55,44 @@ class ExportTests(unittest.TestCase):
             self.assertLess(red_at(1.8), 100)
 
 
+    def test_other_codecs_single_and_parallel(self):
+        project = Project(name="c", width=640, height=360, fps=30)
+        project.tracks[0].clips.append(Clip("solid", 0.0, 2.0, color="#ff3300"))
+        for codec, ext, expected in (("H.265", ".mp4", "hevc"), ("ProRes", ".mov", "prores")):
+            for workers in (1, 2):
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+                    out = str(Path(folder) / f"out{ext}")
+                    exporter = Exporter(project, out, 180, "Fast", workers=workers, codec=codec)
+                    results = []
+                    exporter.finished_ok.connect(lambda p: results.append("ok"))
+                    exporter.failed.connect(lambda m: results.append(m))
+                    exporter.start()
+                    exporter.wait(180000)
+                    app.processEvents()
+                    self.assertEqual(results, ["ok"], (codec, workers, results))
+                    name = subprocess.run([ffmpeg.find_tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                           "stream=codec_name", "-of", "csv=p=0", out], capture_output=True, text=True).stdout.strip()
+                    self.assertEqual(name, expected)
+                    self.assertAlmostEqual(ffmpeg.probe(out).duration, 2.0, delta=0.2)
+
+    def test_the_export_dialog_follows_the_format(self):
+        import tempfile as _t
+
+        from cceditz import storage
+        from cceditz.ui.dialogs import ExportDialog
+        from cceditz.session import Session
+
+        with _t.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            os.environ["APPDATA"] = folder
+            session = Session(storage.create_project("Fmt"))
+            dialog = ExportDialog(session)
+            dialog.path_edit.setText(str(Path(folder) / "video.mp4"))
+            dialog.codec.setCurrentIndex(dialog.codec.findData("ProRes"))
+            self.assertTrue(dialog.path_edit.text().endswith(".mov"))
+            dialog.codec.setCurrentIndex(dialog.codec.findData("H.265"))
+            self.assertTrue(dialog.path_edit.text().endswith(".mp4"))
+            session.close()
+
+
 if __name__ == "__main__":
     unittest.main()

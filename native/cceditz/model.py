@@ -57,12 +57,16 @@ class Transform:
     # Anchor point (pixels, in the layer's own picture, from its center): the point that position, scale and rotation act on.
     anchor_x: Prop = field(default_factory=lambda: Prop(0))
     anchor_y: Prop = field(default_factory=lambda: Prop(0))
+    # Trim paths of a shape layer (percent of the outline): animate them for lines that draw themselves on.
+    trim_start: Prop = field(default_factory=lambda: Prop(0))
+    trim_end: Prop = field(default_factory=lambda: Prop(100))
+    gain: Prop = field(default_factory=lambda: Prop(100))  # audio level in percent (keyframe it to duck music under a hit)
 
     def props(self) -> list[Prop]:
         return [getattr(self, name) for name in PROP_NAMES]
 
 
-PROP_NAMES = ["x", "y", "scale", "rotation", "opacity", "speed", "rot_x", "rot_y", "time_map", "anchor_x", "anchor_y"]
+PROP_NAMES = ["x", "y", "scale", "rotation", "opacity", "speed", "rot_x", "rot_y", "time_map", "anchor_x", "anchor_y", "trim_start", "trim_end", "gain"]
 
 
 @dataclass
@@ -93,6 +97,18 @@ class TextStyle:
     letter_spacing: float = 0.0  # pixels
     line_height: float = 1.0
     skew: float = 0.0  # degrees
+    weight: int = 0  # font weight 100 (thin) .. 900 (black); 0 = regular, or bold when `bold` is on
+    align: str = "center"  # left | center | right (of several lines)
+    word_spacing: float = 0.0  # extra pixels between words
+    box_width: float = 0.0  # lines wrap at this width in pixels (0 = most of the frame)
+    fill_opacity: float = 100.0  # percent: 0 with an outline gives hollow letters
+    # --- clean extras: a thin rule above / below the text, and a box behind it (subtitles, lower thirds)
+    rule: str = "none"  # none | above | below | both
+    rule_color: str = ""  # "" = the text color
+    bg_color: str = ""  # "" = no box
+    bg_opacity: float = 60.0
+    bg_pad: float = 24.0  # pixels
+    bg_radius: float = 12.0
     # --- animation of the letters (no keyframes needed)
     anim: str = "None"  # how the letters appear, see textfx.INTROS
     anim_by: str = "char"  # char | word | line
@@ -118,6 +134,32 @@ class Effect:
     enabled: bool = True
     id: str = field(default_factory=new_id)
     keys: list[Key] = field(default_factory=list)  # keyframes of the amount (seconds from the clip start); empty = `amount`
+    pkeys: dict = field(default_factory=dict)  # keyframes of number parameters: {name: [Key, ...]}; the value in `params` is used without keys
+
+
+MASK_PROPS = ["x", "y", "width", "height", "rotation", "feather", "expansion", "opacity"]
+
+
+@dataclass
+class Mask:
+    """A mask on a layer (see masks.py). Position and size are in pixels of the layer, from its center; every number can be animated."""
+
+    shape: str = "rect"  # rect | ellipse | polygon
+    mode: str = "add"  # add | subtract | intersect | difference
+    invert: bool = False
+    enabled: bool = True
+    name: str = ""
+    roundness: float = 0.0  # rectangle corner radius in pixels
+    points: list = field(default_factory=list)  # polygon vertices as fractions (-1..1) of half the width and height
+    x: Prop = field(default_factory=lambda: Prop(0))
+    y: Prop = field(default_factory=lambda: Prop(0))
+    width: Prop = field(default_factory=lambda: Prop(400))
+    height: Prop = field(default_factory=lambda: Prop(300))
+    rotation: Prop = field(default_factory=lambda: Prop(0))
+    feather: Prop = field(default_factory=lambda: Prop(0))  # soft edge, pixels
+    expansion: Prop = field(default_factory=lambda: Prop(0))  # grows (+) or shrinks (-) the shape, pixels
+    opacity: Prop = field(default_factory=lambda: Prop(100))
+    id: str = field(default_factory=new_id)
 
 
 @dataclass
@@ -134,18 +176,29 @@ class Asset:
     # Beat analysis (see beats.py). Times are in seconds of the file.
     bpm: float = 0.0
     beats: list[float] = field(default_factory=list)
-    hits: list[float] = field(default_factory=list)  # kicks and snares together
-    kicks: list[float] = field(default_factory=list)   # thumps in the low bands
-    snares: list[float] = field(default_factory=list)  # bursts in the middle and high bands (snares, claps)
+    hits: list[float] = field(default_factory=list)  # strong sound onsets (kicks, cowbells, ...)
+    accents: list[float] = field(default_factory=list)  # the big hits only
+    bars: list[float] = field(default_factory=list)     # the first beat of every bar
+    parts: list[float] = field(default_factory=list)    # where the music changes (drops, breakdowns, new verses)
+    breaks: list[float] = field(default_factory=list)   # where the music stops for a moment, and where it comes back
     beat_offset: float = 0.0  # manual shift of all beats and hits
     # Cut-outs (see cutout.py): `origin` is the asset this picture was cut out of, `matte` the settings that were used.
     origin: str = ""
     matte: dict = field(default_factory=dict)
 
+    @property
+    def everything(self) -> list[float]:
+        """Every point where an edit could cut: the beats, the big hits, the bars, the parts and the breaks."""
+        merged: list[float] = []
+        for t in sorted(self.beats + self.accents + self.bars + self.parts + self.breaks):
+            if not merged or t - merged[-1] >= 0.06:
+                merged.append(t)
+        return merged
+
 
 @dataclass
 class Clip:
-    type: str  # media | solid | text | adjust (an adjustment layer: its effects apply to everything below it) | null (an invisible
+    type: str  # media | solid | shape | text | adjust (an adjustment layer: its effects apply to everything below it) | null (an invisible
     #            layer that other layers can be parented to)
     start: float
     duration: float
@@ -153,10 +206,25 @@ class Clip:
     asset_id: str = ""  # media clips
     source_in: float = 0.0  # media clips: where in the file the clip starts
     volume: float = 1.0  # media clips
-    color: str = "#7c6cff"  # solid clips
+    color: str = "#7c6cff"  # solid clips; the fill of a shape
+    color2: str = "#000000"  # solids: the second color of a gradient
+    gradient: str = "none"  # solids: none | linear | radial
+    gradient_angle: float = 90.0  # solids: degrees; 90 = top to bottom
+    # --- shape layers (type "shape")
+    sh_kind: str = "rect"  # rect | ellipse | line | polygon | star
+    sh_w: float = 400.0
+    sh_h: float = 300.0
+    sh_radius: float = 0.0  # rounded corners of a rectangle
+    sh_sides: int = 5  # points of a polygon or star
+    sh_inner: float = 45.0  # star: inner radius in percent
+    sh_fill: bool = True
+    sh_stroke: str = "#ffffff"
+    sh_stroke_w: float = 0.0
+    sh_cap: str = "flat"  # flat | round: the ends of a stroked line
     text: str = ""  # text clips
     style: TextStyle = field(default_factory=TextStyle)  # text clips
     effects: list[Effect] = field(default_factory=list)
+    masks: list[Mask] = field(default_factory=list)  # applied before the effects, in order
     blend: str = "normal"  # normal | add | screen | multiply | overlay | lighten | darken | difference
     fit: str = "fit"  # fit | fill | stretch | blur (a blurred copy fills the space around the picture)
     fade_in: float = 0.0  # seconds of sound fade
@@ -269,7 +337,10 @@ class Project:
             d = dict(d)
             d["transform"] = transform(d.get("transform", {}))
             d["style"] = TextStyle(**d["style"]) if "style" in d else TextStyle()
-            d["effects"] = [Effect(**{**e, "keys": [Key(**k) for k in e.get("keys", [])]}) for e in d.get("effects", [])]
+            d["masks"] = [Mask(**{**m, **{n: prop(m[n]) for n in MASK_PROPS if n in m}}) for m in d.get("masks", [])]
+            d["effects"] = [Effect(**{**e, "keys": [Key(**k) for k in e.get("keys", [])],
+                                      "pkeys": {n: [Key(**k) for k in ks] for n, ks in e.get("pkeys", {}).items()}})
+                            for e in d.get("effects", [])]
             return Clip(**d)
 
         project = Project(
@@ -286,7 +357,7 @@ class Project:
             markers=list(data.get("markers", [])),
             work_in=data.get("work_in", 0.0),
             work_out=data.get("work_out", 0.0),
-            assets=[Asset(**a) for a in data.get("assets", [])],
+            assets=[Asset(**{k: v for k, v in a.items() if k in Asset.__dataclass_fields__}) for a in data.get("assets", [])],
             tracks=[Track(id=t["id"], clips=[clip(c) for c in t.get("clips", [])]) for t in data.get("tracks", [])],
         )
         return project
