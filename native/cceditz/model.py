@@ -43,12 +43,15 @@ class Transform:
     speed: Prop = field(default_factory=lambda: Prop(100))
     rot_x: Prop = field(default_factory=lambda: Prop(0))  # 3D tilt around the horizontal axis, degrees
     rot_y: Prop = field(default_factory=lambda: Prop(0))  # 3D turn around the vertical axis, degrees
+    # Time remap, as in After Effects: the moment of the FILE (seconds from its start) that is shown at each moment of the
+    # clip. Active as soon as it has keys (then `speed` is ignored); the curve may run backwards or stand still.
+    time_map: Prop = field(default_factory=lambda: Prop(0))
 
     def props(self) -> list[Prop]:
         return [getattr(self, name) for name in PROP_NAMES]
 
 
-PROP_NAMES = ["x", "y", "scale", "rotation", "opacity", "speed", "rot_x", "rot_y"]
+PROP_NAMES = ["x", "y", "scale", "rotation", "opacity", "speed", "rot_x", "rot_y", "time_map"]
 
 
 @dataclass

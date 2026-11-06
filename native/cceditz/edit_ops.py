@@ -32,9 +32,10 @@ def clip_beat_times(project: Project, clip: Clip, kind: str = "beats") -> np.nda
     marks = getattr(asset, kind, None) if asset else None
     if not marks:
         return np.empty(0)
-    speed = clip.transform.speed
+    speed, mapping = clip.transform.speed, clip.transform.time_map
     key = (clip.id, kind, clip.start, clip.duration, clip.source_in, asset.beat_offset, len(marks), marks[0], marks[-1],
-           speed.value, tuple((k.time, k.value, k.ease) for k in speed.keys))
+           speed.value, tuple((k.time, k.value, k.ease) for k in speed.keys),
+           tuple((k.time, k.value, k.ease) for k in mapping.keys))
     cached = _beat_cache.get(key)
     if cached is None:
         rel = np.asarray(marks, dtype=float) + asset.beat_offset - clip.source_in
@@ -178,6 +179,8 @@ def max_length(project: Project, clip: Clip) -> float:
     asset = project.asset(clip.asset_id) if clip.type == "media" else None
     if asset is None or asset.kind == "image":
         return float("inf")
+    if remap.has_map(clip):
+        return float("inf")  # the curve says where in the file we are; past its last key the picture just holds
     available = asset_length(project, asset) - clip.source_in
     if remap.is_plain(clip):
         return available
@@ -194,6 +197,15 @@ def max_length(project: Project, clip: Clip) -> float:
         mid = (lo + hi) / 2
         lo, hi = (mid, hi) if remap.integral(speed, mid) < available else (lo, mid)
     return lo
+
+
+def clamp_map(project: Project, clip: Clip) -> None:
+    """Keeps the time-remap keys inside the file (a key cannot point before its start or after its end)."""
+    asset = project.asset(clip.asset_id) if clip.type == "media" else None
+    if asset is None or not asset.duration:
+        return
+    for key in clip.transform.time_map.keys:
+        key.value = min(max(0.0, key.value), asset.duration)
 
 
 def clamp_to_source(project: Project, clip: Clip) -> None:

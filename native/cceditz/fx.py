@@ -17,6 +17,7 @@ import random
 from typing import Iterable
 
 from . import edit_ops as ops
+from . import remap
 from .frames import snap_to_frame
 from .model import Clip, Key, Project, Prop
 
@@ -160,6 +161,8 @@ def apply_speed_ramp(project: Project, clip: Clip, name: str, at: float, slow: f
     """`at`: the time (seconds from the start of the clip) the ramp is built around. `slow`, `fast`: percent."""
     if clip.type != "media":
         raise ValueError("Only video and audio clips have a speed.")
+    if remap.has_map(clip):
+        raise ValueError("This clip uses Time remap, which replaces its speed. Turn Time remap off first.")
     speed = clip.transform.speed
     lead, trail = (0.5, 0.6) if name.startswith("Fast") else (0.4, 0.6)
     at = min(max(at, lead), max(lead, clip.duration - trail))  # keep the whole ramp inside the clip if it fits

@@ -53,6 +53,7 @@ class _Drag:
     prev_start: float = 0.0
     moving: list = field(default_factory=list)  # keys being dragged: (key, original time)
     speed0: object = None  # the speed animation when a trim started
+    map0: object = None    # the time-remap curve when a trim started
     first: float = 0.0
     last: float = 0.0
 
@@ -282,7 +283,9 @@ class TimelineCanvas(QWidget):
             name = "Adjustment layer"
         else:
             name = asset.name if asset else "Missing media"
-            if not remap.is_plain(clip):
+            if remap.has_map(clip):
+                name += "   ⏱ remap"
+            elif not remap.is_plain(clip):
                 speed = clip.transform.speed
                 name += f"   ⏩ {speed.value:g}%" if not speed.keys else "   ⏩ ramp"
         badge = len([e for e in clip.effects if e.enabled])
@@ -451,6 +454,7 @@ class TimelineCanvas(QWidget):
         group = [(c, c.start, self.project.lane_of(c.id)) for c in self.session.selected_clips] if part == "move" else []
         self._drag = _Drag(part, clip, x0=x, y0=y, start=clip.start, duration=clip.duration,
                            source_in=clip.source_in, prev_start=clip.start, speed0=copy.deepcopy(clip.transform.speed),
+                           map0=copy.deepcopy(clip.transform.time_map),
                            lane0=self.project.lane_of(clip.id), group=group, pressed=clip.id)
 
     def mouseMoveEvent(self, e) -> None:
@@ -562,7 +566,8 @@ class TimelineCanvas(QWidget):
         if start is None:
             start = d.start + dx
         start = min(end_sec - ops.min_length(project), max(prev_end, start))
-        if can_extend:
+        mapped = bool(d.map0 is not None and d.map0.keys)
+        if can_extend and not mapped:  # (a time-remap curve just holds its first picture)
             rate = float(d.speed0.value if not d.speed0.keys else an.value_at(d.speed0, 0)) / 100
             room = d.source_in / rate if rate > 1e-9 else float("inf")
             start = max(start, d.start - room)  # cannot start before the file does
@@ -571,7 +576,10 @@ class TimelineCanvas(QWidget):
         d.prev_start = start
         clip.start = start
         clip.duration = end_sec - start
-        if can_extend:  # the file position moves with the speed of the clip
+        if can_extend and mapped:  # the curve says which part of the file is shown: cut its start off (or extend it)
+            clip.transform.time_map = remap.trimmed_speed(d.map0, start - d.start)
+            clip.source_in = max(0.0, float(remap.curve(d.map0, start - d.start)))
+        elif can_extend:  # the file position moves with the speed of the clip
             clip.transform.speed = remap.trimmed_speed(d.speed0, start - d.start)
             clip.source_in = d.source_in + float(remap.integral(d.speed0, start - d.start))
         self.snap_line = ops.touching(project, clip.start, clip.duration, self.playhead, clip.id)

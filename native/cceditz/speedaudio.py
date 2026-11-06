@@ -19,7 +19,8 @@ RATE = ffmpeg.SAMPLE_RATE
 
 
 def signature(clip: Clip, asset: Asset) -> tuple:
-    return (asset.path, round(clip.source_in, 4), round(remap.source_span(clip), 3))
+    first, last = remap.source_range(clip)
+    return (asset.path, round(first, 4), round(last, 3))
 
 
 def fade_gain(clip: Clip, local: np.ndarray) -> np.ndarray:
@@ -32,13 +33,15 @@ def fade_gain(clip: Clip, local: np.ndarray) -> np.ndarray:
     return gain
 
 
-def render_block(data: np.ndarray, clip: Clip, local_start: float, frames: int) -> np.ndarray:
+def render_block(data: np.ndarray, clip: Clip, local_start: float, frames: int, origin: float | None = None) -> np.ndarray:
     """`frames` stereo samples (float32, 16 bit scale) of the clip starting `local_start` seconds into it.
-    `data` is the decoded file from `clip.source_in` on."""
+    `data` is the decoded file from second `origin` on (default: `clip.source_in`). A clip that plays backwards
+    reads `data` backwards, so it sounds reversed."""
+    origin = clip.source_in if origin is None else origin
     local = local_start + np.arange(frames) / RATE
     inside = (local >= 0) & (local < clip.duration)
-    position = remap.source_offset(clip, np.clip(local, 0, clip.duration)) * RATE
-    moving = np.append(np.diff(position) > 1e-9, bool(frames > 1 and (position[-1] - position[-2]) > 1e-9))
+    position = (remap.source_offset(clip, np.clip(local, 0, clip.duration)) + clip.source_in - origin) * RATE
+    moving = np.append(np.abs(np.diff(position)) > 1e-9, bool(frames > 1 and abs(position[-1] - position[-2]) > 1e-9))
     whole = np.floor(position).astype(np.int64)
     fraction = (position - whole).astype(np.float32)[:, None]
     usable = inside & moving & (whole >= 0) & (whole + 1 < len(data))
@@ -55,7 +58,8 @@ class SpeedAudio:
     def __init__(self, clip: Clip, asset: Asset) -> None:
         self.key = signature(clip, asset)
         self.data: np.ndarray | None = None
-        self._path, self._start, self._length = asset.path, clip.source_in, remap.source_span(clip) + 0.1
+        first, last = remap.source_range(clip)
+        self._path, self._start, self._length = asset.path, first, last - first + 0.1
         threading.Thread(target=self._load, daemon=True).start()
 
     def _load(self) -> None:
@@ -67,11 +71,12 @@ class SpeedAudio:
     def render(self, clip: Clip, local_start: float, frames: int) -> np.ndarray:
         if self.data is None:
             return np.zeros((frames, 2), dtype=np.float32)
-        return render_block(self.data, clip, local_start, frames)
+        return render_block(self.data, clip, local_start, frames, self._start)
 
 
 def render_clip(clip: Clip, asset: Asset) -> np.ndarray:
     """The whole sound of a clip, for the export (waits for the decoder)."""
-    data = ffmpeg.decode_audio(asset.path, clip.source_in, remap.source_span(clip) + 0.1)
+    first, last = remap.source_range(clip)
+    data = ffmpeg.decode_audio(asset.path, first, last - first + 0.1)
     frames = round(clip.duration * RATE)
-    return render_block(data, clip, 0.0, frames)
+    return render_block(data, clip, 0.0, frames, first)

@@ -40,6 +40,10 @@ def preview_size(project: Project) -> tuple[int, int]:
 # --- Pictures ---------------------------------------------------------------------------------------------
 
 
+SEEK_WINDOW = 12  # frames kept (and decoded in one go) for a clip that plays backwards
+SEEK_AHEAD = 15   # a jump forward of at most this many frames is decoded through instead of restarting the decoder
+
+
 class Feed:
     """One running decoder for one clip.
 
@@ -53,17 +57,70 @@ class Feed:
         # At normal speed the decoder delivers exactly the project's frames; otherwise the file's own frames.
         self.rate = fps if plain else min(120.0, max(float(fps), asset.fps or float(fps)))
         self.size = size
+        self.path = asset.path
         self.src0 = float(remap.source_time(clip, base))  # position in the file of frame 0
         self.next_index = 0
         self.image: QImage | None = None
-        self.reader = ffmpeg.FrameReader(asset.path, self.src0, self.rate, size[0], size[1])
+        # A clip that plays backwards cannot be streamed in order: it keeps a window of decoded frames instead.
+        self.seeking = not remap.is_forward(clip)
+        self.reader: ffmpeg.FrameReader | None = None
+        if self.seeking:
+            self.first = 0  # file frame number of window[0]
+            self.window: list[bytes] = []
+            self.ended = False
+            self.last_want = -1
+        else:
+            self.reader = ffmpeg.FrameReader(asset.path, self.src0, self.rate, size[0], size[1])
 
     def _wanted(self, local: float) -> int:
         return int((float(remap.source_time(self.clip, local)) - self.src0) * self.rate + 1e-6)
 
+    # --- backwards playing: a window of frames around the wanted one ---------------------------------
+
+    def _restart(self, want: int) -> None:
+        """Starts decoding at the wanted frame (going forward) or so that the window ends on it (going backward)."""
+        if self.reader is not None:
+            self.reader.stop()
+        self.first = max(0, want - SEEK_WINDOW + 1) if want < self.last_want else want
+        self.window, self.ended = [], False
+        self.reader = ffmpeg.FrameReader(self.path, self.first / self.rate, self.rate, self.size[0], self.size[1])
+
+    def _advance_seeking(self, local: float, block: bool) -> QImage | None:
+        want = max(0, int(float(remap.source_time(self.clip, local)) * self.rate + 1e-6))
+        end = self.first + len(self.window)
+        if want < self.first or (want >= end and not self.ended and want > end + SEEK_AHEAD) or (
+                self.reader is None and not self.ended):
+            self._restart(want)
+        tries = 0
+        while self.reader is not None and self.first + len(self.window) <= want:
+            data, finished = self.reader.next_frame(block=block)
+            if data is None:
+                if finished:
+                    self.ended = True
+                    self.reader.stop()
+                    self.reader = None
+                elif block and tries < 60:  # (the export waits for the decoder)
+                    tries += 1
+                    continue
+                break
+            self.window.append(data)
+            if len(self.window) > 2 * SEEK_WINDOW:
+                self.window.pop(0)
+                self.first += 1
+        self.last_want = want
+        if self.window:
+            index = want - self.first
+            if 0 <= index < len(self.window):
+                self.image = to_image(self.window[index], *self.size)
+            elif index >= len(self.window) and self.ended:
+                self.image = to_image(self.window[-1], *self.size)  # past the last picture of the file
+        return self.image
+
     def advance(self, local: float, block: bool = False) -> QImage | None:
         """Takes frames from the decoder until the one for `local` is reached. When playing, a decoder that
         is behind just keeps the last picture on screen; the export (`block=True`) waits for every frame."""
+        if self.seeking:
+            return self._advance_seeking(local, block)
         want = self._wanted(local)
         latest = None
         while self.next_index <= want:
@@ -78,10 +135,14 @@ class Feed:
 
     def is_behind(self, local: float) -> bool:
         """True if `local` is earlier than what was already shown (the playhead jumped back)."""
+        if self.seeking:
+            return False  # it finds its own way back
         return self._wanted(local) < self.next_index - 2
 
     def stop(self) -> None:
-        self.reader.stop()
+        if self.reader is not None:
+            self.reader.stop()
+            self.reader = None
 
 
 class PreviewEngine(QObject):

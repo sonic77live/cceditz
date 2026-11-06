@@ -38,7 +38,7 @@ from itself (`CCEditz.exe --segment ...`) and finds ffmpeg in its `ffmpeg` folde
 | `fxlooks.py`, `autoedit.py` | One-click effect looks, transitions for cuts, beat packs, and an automatic montage that cuts your footage to the beat |
 | `export.py`, `segment.py` | Draws every frame at export size and pipes it to ffmpeg (H.264). Long exports are split into segments that render in parallel worker processes; ffmpeg joins them and mixes the audio (AAC) |
 | `edit_ops.py`, `animation.py`, `frames.py`, `history.py` | Editing rules (snapping, no overlaps, splitting), keyframes, the frame grid, undo / redo |
-| `remap.py`, `speedaudio.py` | Time remapping: the speed of a clip is a keyframable curve, and its integral says which moment of the file is shown. Sound of sped-up / slowed-down clips is resampled to match |
+| `remap.py`, `speedaudio.py` | Time remapping: the speed of a clip is a keyframable curve, and its integral says which moment of the file is shown (or a direct After-Effects style time-remap curve, which can also run backwards). Sound of sped-up / slowed-down clips is resampled to match |
 | `beats.py` | Beat detection with numpy: onsets, tempo, beat tracking, and a perfectly even beat grid when the tempo is steady |
 | `fx.py` | Animation presets (intros, effects on every beat, speed ramps). They only write ordinary keyframes |
 | `captions.py` | Speech to text with word timestamps (faster-whisper, local) and turning words into styled text clips |
@@ -125,7 +125,16 @@ Select a video or audio clip: *Speed* (100 % = normal) is in the effect controls
 speed ramp: the speed keys appear under the lanes like any other keyframes, and *Ease* gives smooth ramps.
 Presets (*Clip → Keyframe presets → Speed ramp*) build the common ones around the playhead: slow-mo dip, fast-slow-fast,
 freeze frame, and a slow-mo dip on every beat. The sound follows the speed (faster = higher, like tape).
-A clip shortens itself if a higher speed would run past the end of its file. Speed cannot go below 0 (no reverse yet).
+A clip shortens itself if a higher speed would run past the end of its file. Speed itself cannot go below 0.
+
+**Time remap (like After Effects)**: *Clip → Time remap → Enable time remapping* turns the speed into a curve of *which second
+of the file is shown* at each moment of the clip. It starts with two keys that play the clip exactly as before (a speed ramp is
+sampled). Then move the playhead, change the *Time remap* value, and a keyframe is set; a key that is lower than the one before
+plays **backwards**. *Reverse* mirrors the whole clip, *Freeze frame* turns the key at the playhead into a hold key (the picture
+stands still until the next key; click again to undo), *Ease* / *Linear* change the ramps between keys. The sound follows the curve
+(reversed sound plays backwards, a frozen picture is silent). While it is on, the *Speed* section is hidden; turning it off plays
+the clip at normal speed from where the curve started. Backwards stretches are decoded in small windows, so the preview can lag
+a little there; the export is exact.
 
 ### Auto captions (right tab *Captions*)
 

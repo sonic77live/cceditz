@@ -17,6 +17,7 @@ PROPS: list[tuple[str, str, str, float, float]] = [
     ("rot_x", "3D tilt", "°", -360, 360),
     ("rot_y", "3D turn", "°", -360, 360),
     ("speed", "Speed", "%", 0, 1600),
+    ("time_map", "Time remap", "s", 0, 36000),
 ]
 
 
@@ -114,9 +115,9 @@ def set_ease(transform: Transform, ids: set[str], ease: str) -> None:
 
 def shift_keys(transform: Transform, delta: float) -> None:
     """Moves all keys by `delta` seconds (used when the start of a clip is trimmed).
-    The speed keys are left alone: they change the position in the file and are handled by remap.trimmed_speed."""
+    The speed and time-map keys are left alone: they change the position in the file and are handled by remap.trimmed_speed."""
     for name in PROP_NAMES:
-        if name == "speed":
+        if name in ("speed", "time_map"):
             continue
         for key in getattr(transform, name).keys:
             key.time += delta

@@ -12,7 +12,7 @@ from .scrub import ScrubField
 
 from .. import animation as an
 from .. import edit_ops as ops
-from .. import fx
+from .. import fx, remap
 from ..compositor import BLEND_MODES, FIT_MODES
 from ..session import Session
 from . import theme
@@ -25,6 +25,9 @@ SLIDER_RANGE = {"x": (-2000, 2000), "y": (-2000, 2000), "scale": (0, 200), "rota
 
 SPEED_CHIPS = {"Slow-mo dip": "Slow-mo dip at playhead", "Fast-slow-fast": "Fast - slow - fast at playhead",
                "Freeze frame": "Freeze frame at playhead", "Dip on every beat": "Slow-mo dip on every beat"}
+
+
+REMAP_CHIPS = {"Reverse": "reverse", "Freeze frame": "freeze", "Ease": "ease", "Linear": "linear"}
 
 
 class _PropRow(QWidget):
@@ -44,7 +47,8 @@ class _PropRow(QWidget):
         self.slider.setRange(int(lo * 10), int(hi * 10))
         self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         # a value to drag sideways (Shift: faster, Ctrl: finer) or to click and type, as in After Effects
-        self.spin = ScrubField(minimum, maximum, 1, f" {unit}" if unit else "", 1.0)
+        timed = name == "time_map"  # seconds of the file: finer steps and more digits
+        self.spin = ScrubField(minimum, maximum, 3 if timed else 1, f" {unit}" if unit else "", 0.04 if timed else 1.0)
         self.spin.setObjectName("value")
         self.spin.setFixedWidth(78)
         self.prev = self._tool("\u25c0", "Previous keyframe")
@@ -125,6 +129,23 @@ class EffectControls(QWidget):
         self.speed_chips.picked.connect(self._speed_chip)
         self.speed_section.body.addWidget(self.speed_chips)
         column.addWidget(self.speed_section)
+
+        # Time remap (as in After Effects): a curve of which second of the file is shown, with keyframes.
+        self.remap_section = Section("Time remap")
+        self.remap_button = button("Enable time remapping", self._remap_toggle)
+        self.remap_button.setToolTip("Replaces the speed with a curve: set the time of the file at keyframes. "
+                                     "Keys that go down play backwards; a hold key freezes the picture.")
+        self.remap_section.body.addWidget(self.remap_button)
+        self.remap_section.body.addWidget(self.rows["time_map"])
+        self.rows["time_map"].stopwatch.setVisible(False)  # (the button above turns it on and off)
+        self.remap_chips = ChipGroup(list(REMAP_CHIPS))
+        self.remap_chips.set_current(None)
+        self.remap_chips.picked.connect(self._remap_chip)
+        self.remap_section.body.addWidget(self.remap_chips)
+        self.remap_note = muted("“Time remap” is the second of the file shown at the playhead. Move the playhead, change the "
+                                "value, and a keyframe is set. Lower values than before play backwards.", wrap=True)
+        self.remap_section.body.addWidget(self.remap_note)
+        column.addWidget(self.remap_section)
 
         self.layer_section = Section("Layer")
         self.blend_box = QComboBox()
@@ -236,7 +257,7 @@ class EffectControls(QWidget):
             return clip.type == "solid"
         if attr in ("volume", "fade_in", "fade_out"):
             return sounds
-        if attr == "speed":
+        if attr in ("speed", "time_map"):
             return timed
         return True
 
@@ -268,7 +289,18 @@ class EffectControls(QWidget):
             set_dot(self, theme.CLIP_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else "video")))
 
         self._loading = True
-        self.speed_section.setVisible(timed)
+        mapped = timed and all(remap.has_map(c) for c in clips)
+        self.speed_section.setVisible(timed and not mapped)  # (a time-remap curve replaces the speed)
+        self.remap_section.setVisible(timed)
+        self.remap_button.setText("Turn time remapping off" if mapped else "Enable time remapping")
+        for widget in (self.rows["time_map"], self.remap_chips):
+            widget.setVisible(mapped)
+        self.remap_note.setVisible(mapped)
+        if mapped and asset is not None and asset.duration:  # the slider spans the whole file
+            slider = self.rows["time_map"].slider
+            slider.blockSignals(True)
+            slider.setRange(0, int(asset.duration * 10))
+            slider.blockSignals(False)
         self.transform_3d.setVisible(visual)
         self.layer_section.setVisible(visual)
         self.fit_row.setVisible(all(c.type == "media" for c in clips))
@@ -296,6 +328,8 @@ class EffectControls(QWidget):
                 row.spin.blockSignals(True)
                 row.spin.setValue(an.value_at(prop, local))
                 row.spin.blockSignals(False)
+            if name == "time_map" and not animated:
+                continue  # (switched off: nothing to show)
             row.stopwatch.setText("\u25c6" if animated else "\u25c7")
             row.set_slider(an.value_at(prop, local))
             row.stopwatch.setProperty("animated", animated)
@@ -317,6 +351,8 @@ class EffectControls(QWidget):
             change(getattr(target.transform, name), self._local(target))
             if name == "speed":
                 ops.clamp_to_source(self.session.project, target)  # a faster clip must not run past the end of its file
+            elif name == "time_map":
+                ops.clamp_map(self.session.project, target)  # a key cannot point outside the file
         if live:
             self.session.touch()  # preview only; the end of the drag saves it as one undo step
         else:
@@ -377,6 +413,37 @@ class EffectControls(QWidget):
             self.ramp_combo.setCurrentText(SPEED_CHIPS[name])
             self._apply_ramp()
         self.speed_chips.set_current(None)
+
+    # time remap ----------------------------------------------------------------------------------------------------
+
+    def _remap_clips(self) -> list:
+        return self._targets("time_map")
+
+    def _remap_toggle(self) -> None:
+        clips = self._remap_clips()
+        if not clips:
+            return
+        if all(remap.has_map(c) for c in clips):
+            for clip in clips:
+                remap.disable_map(clip)
+                ops.clamp_to_source(self.session.project, clip)
+        else:
+            for clip in clips:
+                remap.enable_map(clip)
+        self.session.commit()
+
+    def _remap_chip(self, name: str) -> None:
+        action = REMAP_CHIPS[name]
+        for clip in self._remap_clips():
+            if action == "reverse":
+                remap.reverse_map(clip)
+            elif action == "freeze":
+                remap.toggle_hold(clip, self._local(clip))
+            else:
+                for key in clip.transform.time_map.keys:
+                    key.ease = action
+        self.remap_chips.set_current(None)
+        self.session.commit()
 
     def _apply_ramp(self) -> None:
         project = self.session.project
