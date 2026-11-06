@@ -24,10 +24,18 @@ class Key:
 
 @dataclass
 class Prop:
-    """A number that is either constant (`value`) or animated (`keys`)."""
+    """A number that is either constant (`value`) or animated (`keys`).
+
+    Two "expressions" can sit on top of it, as in After Effects: `wiggle_amp` / `wiggle_freq` add smooth random movement
+    (amplitude in the unit of the property, frequency in wiggles per second), and `loop` repeats the keyframes after the last
+    key (cycle | pingpong | offset; "none" = off)."""
 
     value: float
     keys: list[Key] = field(default_factory=list)
+    wiggle_amp: float = 0.0
+    wiggle_freq: float = 0.0
+    loop: str = "none"
+    seed: int = 0
 
 
 @dataclass
@@ -46,12 +54,15 @@ class Transform:
     # Time remap, as in After Effects: the moment of the FILE (seconds from its start) that is shown at each moment of the
     # clip. Active as soon as it has keys (then `speed` is ignored); the curve may run backwards or stand still.
     time_map: Prop = field(default_factory=lambda: Prop(0))
+    # Anchor point (pixels, in the layer's own picture, from its center): the point that position, scale and rotation act on.
+    anchor_x: Prop = field(default_factory=lambda: Prop(0))
+    anchor_y: Prop = field(default_factory=lambda: Prop(0))
 
     def props(self) -> list[Prop]:
         return [getattr(self, name) for name in PROP_NAMES]
 
 
-PROP_NAMES = ["x", "y", "scale", "rotation", "opacity", "speed", "rot_x", "rot_y", "time_map"]
+PROP_NAMES = ["x", "y", "scale", "rotation", "opacity", "speed", "rot_x", "rot_y", "time_map", "anchor_x", "anchor_y"]
 
 
 @dataclass
@@ -106,6 +117,7 @@ class Effect:
     params: dict = field(default_factory=dict)
     enabled: bool = True
     id: str = field(default_factory=new_id)
+    keys: list[Key] = field(default_factory=list)  # keyframes of the amount (seconds from the clip start); empty = `amount`
 
 
 @dataclass
@@ -133,7 +145,8 @@ class Asset:
 
 @dataclass
 class Clip:
-    type: str  # media | solid | text | adjust (an adjustment layer: its effects apply to everything below it)
+    type: str  # media | solid | text | adjust (an adjustment layer: its effects apply to everything below it) | null (an invisible
+    #            layer that other layers can be parented to)
     start: float
     duration: float
     transform: Transform = field(default_factory=Transform)
@@ -150,6 +163,17 @@ class Clip:
     fade_out: float = 0.0
     group: str = ""  # clips made together (generated captions) share a group, so they can be restyled at once
     id: str = field(default_factory=new_id)
+    # --- layer switches and relations, as in After Effects
+    name: str = ""  # a name of your own ("" = the default one)
+    visible: bool = True  # the eye: a hidden layer is not drawn
+    solo: bool = False  # while any layer is soloed, only soloed layers are drawn
+    motion_blur: float = 0.0  # shutter angle in degrees (0 = off, 180 = the usual film look, 360 = a full frame)
+    parent: str = ""  # id of the layer whose position, rotation and scale this layer follows
+    matte: str = "none"  # none | alpha | alpha_inv | luma | luma_inv: cut this layer out with the layer `matte_id`
+    matte_id: str = ""
+    locked: bool = False  # a locked layer cannot be moved, trimmed, split or deleted (it can still be selected and edited)
+    muted: bool = False  # the speaker: a muted layer plays no sound (and is not exported with sound)
+    lane_hint: int = field(default=0, repr=False, compare=False)  # (only used by copy / paste; not saved)
 
     @property
     def end(self) -> float:
@@ -175,6 +199,9 @@ class Project:
     snap_beats: bool = True  # the timeline snaps to the beats of music clips
     beat_asset: str = ""  # the song whose beats the timeline uses ("" = the analyzed music, whatever it is)
     assets: list[Asset] = field(default_factory=list)
+    markers: list[float] = field(default_factory=list)  # seconds; the timeline snaps to them
+    work_in: float = 0.0   # the work area: what is looped in the preview and what is exported (work_out 0 = the whole edit)
+    work_out: float = 0.0
     # The first track is the top lane of the timeline and is drawn on top of the others.
     tracks: list[Track] = field(default_factory=list)
 
@@ -208,6 +235,14 @@ class Project:
     def duration(self) -> float:
         return max((c.end for c in self.clips()), default=0.0)
 
+    def work_range(self) -> tuple[float, float]:
+        """(start, end) of the work area, or the whole edit when none is set."""
+        end = self.duration()
+        lo, hi = max(0.0, self.work_in), min(end, self.work_out)
+        if self.work_out > self.work_in + 1e-6 and hi > lo + 1e-6:
+            return lo, hi
+        return 0.0, end
+
     def layers_bottom_up(self) -> list[Clip]:
         """All clips in drawing order: the bottom lane first, so higher lanes are drawn on top."""
         return [c for t in reversed(self.tracks) for c in t.clips]
@@ -215,12 +250,17 @@ class Project:
     # --- JSON -------------------------------------------------------------------------------
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        for track in data["tracks"]:
+            for clip in track["clips"]:
+                clip.pop("lane_hint", None)
+        return data
 
     @staticmethod
     def from_dict(data: dict) -> "Project":
         def prop(d: dict) -> Prop:
-            return Prop(d["value"], [Key(**k) for k in d.get("keys", [])])
+            return Prop(d["value"], [Key(**k) for k in d.get("keys", [])], d.get("wiggle_amp", 0.0), d.get("wiggle_freq", 0.0),
+                        d.get("loop", "none"), d.get("seed", 0))
 
         def transform(d: dict) -> Transform:
             return Transform(**{name: prop(d[name]) for name in PROP_NAMES if name in d})
@@ -229,7 +269,7 @@ class Project:
             d = dict(d)
             d["transform"] = transform(d.get("transform", {}))
             d["style"] = TextStyle(**d["style"]) if "style" in d else TextStyle()
-            d["effects"] = [Effect(**e) for e in d.get("effects", [])]
+            d["effects"] = [Effect(**{**e, "keys": [Key(**k) for k in e.get("keys", [])]}) for e in d.get("effects", [])]
             return Clip(**d)
 
         project = Project(
@@ -243,6 +283,9 @@ class Project:
             background=data.get("background", "#000000"),
             snap_beats=data.get("snap_beats", True),
             beat_asset=data.get("beat_asset", ""),
+            markers=list(data.get("markers", [])),
+            work_in=data.get("work_in", 0.0),
+            work_out=data.get("work_out", 0.0),
             assets=[Asset(**a) for a in data.get("assets", [])],
             tracks=[Track(id=t["id"], clips=[clip(c) for c in t.get("clips", [])]) for t in data.get("tracks", [])],
         )

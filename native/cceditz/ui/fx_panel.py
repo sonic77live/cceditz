@@ -8,9 +8,10 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu,
                                QToolButton, QVBoxLayout, QWidget)
 
+from .. import animation as an
 from .. import effects as fx
 from .. import fxlooks
-from ..model import Clip, Effect, new_id
+from ..model import Clip, Effect, Prop, new_id
 from ..session import Session
 from . import theme
 from PySide6.QtWidgets import QPushButton
@@ -117,6 +118,20 @@ class FXPanel(QWidget):
         self.amount = NumberField(0, 100, 50, 0, " %")
         self.amount.valueChanged.connect(lambda v: self._set("amount", v))
         self.editor.row("Amount", self.amount)
+        # the amount can be keyframed over the clip, like any property
+        animate = QWidget()
+        animate_row = QHBoxLayout(animate)
+        animate_row.setContentsMargins(0, 0, 0, 0)
+        animate_row.setSpacing(6)
+        self.amount_stopwatch = icon_button("\u25c7", self._toggle_amount_animation, "Animate the amount: keyframes over the clip", 24)
+        self.amount_key = icon_button("\u25c7", self._toggle_amount_key, "Add or remove an amount keyframe at the playhead", 24)
+        self.amount_prev = icon_button("\u25c0", lambda: self._jump_amount_key(-1), "Previous amount keyframe", 24)
+        self.amount_next = icon_button("\u25b6", lambda: self._jump_amount_key(1), "Next amount keyframe", 24)
+        for b in (self.amount_stopwatch, self.amount_prev, self.amount_key, self.amount_next):
+            animate_row.addWidget(b)
+        self.amount_note = muted("")
+        animate_row.addWidget(self.amount_note, 1)
+        self.editor.row("Animate", animate, False)
         self.window_box = Segmented()
         for key, label in (("always", "Always"), ("start", "Start"), ("end", "End"), ("beats", "Beat"), ("hits", "Hit")):
             self.window_box.addItem(label, key)
@@ -169,6 +184,7 @@ class FXPanel(QWidget):
 
         for signal in (session.changed, session.selection_changed):
             signal.connect(self.refresh)
+        session.player.time_changed.connect(self._sync_amount)
         self.refresh()
 
     # --- menus --------------------------------------------------------------------------------------------------------
@@ -219,10 +235,10 @@ class FXPanel(QWidget):
             self.header_extra.hide()
             set_dot(self, None)
             return
-        kinds = {"adjust": "Adjustment layer", "text": "Text", "solid": "Solid"}
+        kinds = {"adjust": "Adjustment layer", "text": "Text", "solid": "Solid", "null": "Null object"}
         asset = self.session.project.asset(clip.asset_id) if clip.type == "media" else None
         many = len(self._clips())
-        self.header_name.setText(f"{many} clips selected" if many > 1 else kinds.get(clip.type) or (asset.name[:28] if asset else "Clip"))
+        self.header_name.setText(f"{many} clips selected" if many > 1 else clip.name[:28] or kinds.get(clip.type) or (asset.name[:28] if asset else "Clip"))
         self.header_extra.setText("affects everything below")
         self.header_extra.setVisible(clip.type == "adjust")
         set_dot(self, theme.CLIP_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else "video")))
@@ -250,6 +266,55 @@ class FXPanel(QWidget):
             b.setEnabled(has)
         self.stack_hint.setText("" if has else "No effects yet")
 
+    # --- keyframes of the amount -----------------------------------------------------------------------------------
+
+    def _local(self) -> float:
+        clip = self._clip()
+        return min(max(self.session.player.time - clip.start, 0.0), clip.duration) if clip else 0.0
+
+    def _show_amount(self, effect: Effect) -> None:
+        local = self._local()
+        prop = Prop(effect.amount, effect.keys)
+        animated = bool(effect.keys)
+        was, self._building = self._building, True
+        self.amount.setValue(an.value_at(prop, local))
+        self._building = was
+        self.amount_stopwatch.setText("\u25c6" if animated else "\u25c7")
+        self.amount_key.setText("\u25c6" if an.key_at(prop, local) else "\u25c7")
+        for b in (self.amount_prev, self.amount_key, self.amount_next):
+            b.setVisible(animated)
+        self.amount_prev.setEnabled(an.neighbour_key(prop, local, -1) is not None)
+        self.amount_next.setEnabled(an.neighbour_key(prop, local, 1) is not None)
+        self.amount_note.setText(f"{len(effect.keys)} keyframe{'s' if len(effect.keys) != 1 else ''}" if animated else "")
+
+    def _sync_amount(self, *_args) -> None:
+        effect = self._current()
+        if effect is not None and effect.keys and not self._keep_editor:
+            self._show_amount(effect)
+
+    def _edit_amount(self, change) -> None:
+        effect = self._current()
+        if effect is None:
+            return
+        prop = Prop(effect.amount, effect.keys)
+        change(prop, self._local())
+        effect.keys, effect.amount = prop.keys, prop.value
+        self._commit()
+
+    def _toggle_amount_animation(self) -> None:
+        self._edit_amount(an.toggle_animated)
+
+    def _toggle_amount_key(self) -> None:
+        self._edit_amount(an.toggle_key)
+
+    def _jump_amount_key(self, direction: int) -> None:
+        effect, clip = self._current(), self._clip()
+        if effect is None or clip is None:
+            return
+        key = an.neighbour_key(Prop(effect.amount, effect.keys), self._local(), direction)
+        if key is not None:
+            self.session.player.seek(clip.start + key.time)
+
     def _current(self) -> Effect | None:
         clip, item = self._clip(), self.list.currentItem()
         if clip is None or item is None:
@@ -267,7 +332,7 @@ class FXPanel(QWidget):
         self._building = True
         self.name_label.setText(effect.type)
         self.info_label.setText(spec.info)
-        self.amount.setValue(effect.amount)
+        self._show_amount(effect)
         self.window_box.setCurrentIndex(self.window_box.findData(effect.window))
         self.length.setValue(effect.length)
         self.length_row.setVisible(effect.window != "always")
@@ -323,7 +388,12 @@ class FXPanel(QWidget):
         effect = self._current()
         if effect is None or self._building:
             return
-        setattr(effect, attr, value)
+        if attr == "amount" and effect.keys:  # an animated amount: the change becomes a keyframe at the playhead
+            prop = Prop(effect.amount, effect.keys)
+            an.set_value(prop, self._local(), value)
+            effect.keys, effect.amount = prop.keys, prop.value
+        else:
+            setattr(effect, attr, value)
         self._commit(f"{effect.id}:{attr}", rebuild=attr == "window")
 
     def _set_param(self, name: str, value) -> None:

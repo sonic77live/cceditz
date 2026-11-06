@@ -21,7 +21,7 @@ Two kinds of effects:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from PySide6.QtCore import QPointF, Qt
@@ -97,6 +97,13 @@ class Context:
         self.frame = round(time * project.fps)
         self.opaque = True  # False while a see-through layer is being processed
         self._marks: dict[str, np.ndarray] = {}
+
+    def at(self, time: float) -> "Context":
+        """The same context at another moment (for the in-between positions of motion blur)."""
+        other = Context(self.project, time, self.width, self.height)
+        other._marks = self._marks
+        other.opaque = self.opaque
+        return other
 
     def marks(self, kind: str) -> np.ndarray:
         """Frame numbers of the beats (or hits) of the music on the timeline."""
@@ -763,6 +770,16 @@ def active(effects: list[Effect]) -> list[Effect]:
     return [e for e in effects if e.enabled and e.type in SPECS]
 
 
+def at_time(effect: Effect, local: float) -> Effect:
+    """The effect with its amount as animated at `local` seconds into the clip."""
+    if not effect.keys:
+        return effect
+    from .animation import value_at
+    from .model import Prop
+
+    return replace(effect, amount=value_at(Prop(effect.amount, effect.keys), local))
+
+
 def geometry(effects: list[Effect], ctx: Context, clip: Clip, local: float) -> tuple[float, float, float, float]:
     """The combined camera effects: (dx, dy, scale, rotation)."""
     dx = dy = rot = 0.0
@@ -772,7 +789,7 @@ def geometry(effects: list[Effect], ctx: Context, clip: Clip, local: float) -> t
             continue
         env = envelope(e, ctx, clip, local)
         if env > 0.001:
-            a, b, s, r = GEO[e.type](e, env, ctx)
+            a, b, s, r = GEO[e.type](at_time(e, local), env, ctx)
             dx, dy, scale, rot = dx + a, dy + b, scale * s, rot + r
     return dx, dy, scale, rot
 
@@ -795,7 +812,7 @@ def apply_pixel(img: QImage, effects: list[Effect], ctx: Context, clip: Clip, lo
             continue
         env = envelope(e, ctx, clip, local)
         if env > 0.001 or e.window == "always":
-            todo.append((e, env))
+            todo.append((at_time(e, local), env))
     if not todo:
         return img
     a = view(img).copy()  # the one copy: the effects change it in place

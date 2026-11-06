@@ -16,6 +16,28 @@ EPS = 1e-6
 STILL_LENGTH = 5.0  # seconds a still image gets when it is added to the timeline
 
 
+def clip_label(project: Project, clip: Clip) -> str:
+    """The name of a layer as shown in lists: its own name, or what it is (a file name, the text, Solid, ...)."""
+    if clip.name:
+        return clip.name
+    if clip.type == "text":
+        return (clip.text.replace("\n", " ") or "Text")[:24]
+    if clip.type == "media":
+        asset = project.asset(clip.asset_id)
+        return asset.name if asset else "Missing media"
+    return {"solid": "Solid", "adjust": "Adjustment layer", "null": "Null"}.get(clip.type, clip.type.title())
+
+
+def layer_choices(project: Project, exclude: str = "") -> list[tuple[str, str]]:
+    """(id, "lane. name") for every layer, top lane first; used by the parent and track matte lists."""
+    found = []
+    for lane, track in enumerate(project.tracks):
+        for clip in sorted(track.clips, key=lambda c: c.start):
+            if clip.id != exclude:
+                found.append((clip.id, f"{lane + 1}. {clip_label(project, clip)}"))
+    return found
+
+
 def min_length(project: Project) -> float:
     return 1 / project.fps  # one frame
 
@@ -83,6 +105,7 @@ def snap_points(project: Project, playhead: float, ignore_id=None) -> list[float
     for clip in project.clips():
         if clip.id not in skip:
             points += [clip.start, clip.end]
+    points += project.markers
     if project.snap_beats:
         points += project_beats(project).tolist()
     return points
@@ -246,7 +269,7 @@ def split(project: Project, playhead: float, selected_id=None) -> bool:
     changed = False
     only = _ignored(selected_id)
     for clip in list(project.clips()):
-        if only and clip.id not in only:
+        if (only and clip.id not in only) or clip.locked:
             continue
         changed |= split_clip(project, clip, playhead) is not None
     return changed
@@ -315,9 +338,116 @@ def add_text(project: Project, playhead: float, text: str = "TEXT", duration: fl
     return clip
 
 
+def add_null(project: Project, playhead: float, duration: float = 5.0) -> Clip | None:
+    """Adds a null layer (invisible; other layers can be parented to it) at the playhead."""
+    clip = add_solid(project, playhead, duration)
+    if clip is not None:
+        clip.type = "null"
+    return clip
+
+
 def remove_clip(project: Project, clip_id: str) -> None:
     for track in project.tracks:
         track.clips = [c for c in track.clips if c.id != clip_id]
+    for c in project.clips():  # layers that followed or were cut out by it let go
+        if c.parent == clip_id:
+            c.parent = ""
+        if c.matte_id == clip_id:
+            c.matte_id, c.matte = "", "none"
+
+
+# --- markers ------------------------------------------------------------------------------------------
+
+
+def toggle_marker(project: Project, sec: float, fps: float) -> None:
+    """Adds a marker at `sec`, or removes the one that is within two frames of it."""
+    near = [m for m in project.markers if abs(m - sec) <= 2 / fps]
+    if near:
+        project.markers = [m for m in project.markers if m not in near]
+    else:
+        project.markers = sorted([*project.markers, round(sec, 4)])
+
+
+# --- copy, paste, duplicate -------------------------------------------------------------------------------
+
+
+def copy_clips(project: Project, ids: list[str]) -> list[Clip]:
+    """Independent copies of the clips (a clipboard). Parent and matte links to clips that are not copied are cut."""
+    chosen = [c for c in project.clips() if c.id in set(ids)]
+    lanes = {c.id: project.lane_of(c.id) for c in chosen}
+    copies = []
+    for clip in chosen:
+        c = copy.deepcopy(clip)
+        c.lane_hint = lanes[clip.id]  # (a plain attribute: only used by paste)
+        copies.append(c)
+    keep = {c.id for c in copies}
+    for c in copies:
+        if c.parent not in keep:
+            c.parent = ""
+        if c.matte_id not in keep:
+            c.matte_id, c.matte = "", "none"
+    return copies
+
+
+def _renew(clip: Clip) -> Clip:
+    for e in clip.effects:
+        e.id = new_id()
+        for k in e.keys:
+            k.id = new_id()
+    for prop in clip.transform.props():
+        for k in prop.keys:
+            k.id = new_id()
+    return clip
+
+
+def paste_clips(project: Project, clipboard: list[Clip], at: float) -> list[Clip]:
+    """Puts copies of the clipboard on the timeline, the earliest starting at `at`. Each keeps its lane if it is free there,
+    otherwise it goes to the nearest lane with room. Links between the pasted clips are kept (to the new copies)."""
+    if not clipboard:
+        return []
+    first = min(c.start for c in clipboard)
+    ids: dict[str, str] = {}
+    made: list[tuple[Clip, int]] = []
+    for original in sorted(clipboard, key=lambda c: (c.start, getattr(c, "lane_hint", 0))):
+        clip = _renew(copy.deepcopy(original))
+        ids[original.id] = clip.id = new_id()
+        clip.start = max(0.0, at + original.start - first)
+        made.append((clip, getattr(original, "lane_hint", 0)))
+    for clip, _ in made:
+        clip.parent = ids.get(clip.parent, "")
+        if clip.matte_id in ids:
+            clip.matte_id = ids[clip.matte_id]
+        else:
+            clip.matte_id, clip.matte = "", "none"
+    placed = []
+    for clip, hint in made:
+        project.fit_lanes()
+        lanes = sorted(range(len(project.tracks)), key=lambda i: (abs(i - hint), i))
+        for lane in lanes:
+            spot = fit(project, lane, clip.start, clip.duration)
+            if spot is not None and abs(spot - clip.start) < EPS:
+                project.tracks[lane].clips.append(clip)
+                break
+        else:  # no lane has the room at this moment: the nearest free spot of the lowest lane
+            lane = len(project.tracks) - 1
+            clip.start = fit(project, lane, clip.start, clip.duration) or clip.start
+            project.tracks[lane].clips.append(clip)
+        placed.append(clip)
+    project.fit_lanes()
+    return placed
+
+
+def paste_effects(source: Clip, targets: list[Clip]) -> None:
+    """Gives copies of the effects of `source` (with their keyframes) to the targets, after the ones they already have."""
+    for target in targets:
+        if target is source:
+            continue
+        for effect in source.effects:
+            e = copy.deepcopy(effect)
+            e.id = new_id()
+            for k in e.keys:
+                k.id = new_id()
+            target.effects.append(e)
 
 
 def move_to_lane(project: Project, clip: Clip, lane: int) -> None:

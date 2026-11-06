@@ -111,7 +111,7 @@ class EditorWindow(QMainWindow):
         bar.addWidget(export)
 
         media = MediaBrowser(self.session)
-        preview = PreviewPanel(self.session)
+        preview = self.preview = PreviewPanel(self.session)
         effects = EffectControls(self.session)
         self.timeline = TimelinePanel(self.session)
         self.media = media

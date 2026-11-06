@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+import numpy as np
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QTransform
 
@@ -34,23 +35,62 @@ def compose(project: Project, time: float, width: int, height: int, frame_for: F
     canvas.fill(QColor(project.background))
     ctx = effects.Context(project, time, width, height)
     k = width / project.width  # canvas pixels per project pixel
-    for clip in project.layers_bottom_up():
-        if not (clip.start <= time < clip.end):
+    layers = project.layers_bottom_up()
+    by_id = {c.id: c for c in layers}
+    soloing = any(c.solo for c in layers)
+    # A layer that serves as a track matte is not drawn itself (it only cuts out the layer it belongs to).
+    mattes = {c.matte_id for c in layers if c.matte != "none" and c.matte_id in by_id}
+    for clip in layers:
+        if not (clip.start <= time < clip.end) or clip.type == "null" or not clip.visible or clip.id in mattes:
+            continue
+        if soloing and not clip.solo:
             continue
         local = time - clip.start
         if clip.type == "adjust":
             canvas = _adjust(canvas, clip, local, ctx, k)
-        else:
-            _layer(canvas, clip, local, ctx, k, frame_for)
+            continue
+        matte = by_id.get(clip.matte_id) if clip.matte != "none" else None
+        _layer(canvas, clip, local, ctx, k, frame_for, matte, time)
     return canvas
 
 
-def layer_transform(width: int, height: int, k: float, clip: Clip, local: float, dx: float = 0.0, dy: float = 0.0,
-                    scale: float = 1.0, rotation: float = 0.0) -> QTransform:
-    """Where a layer's own coordinates (centered on 0, 0) go on the canvas. dx, dy: fractions of the width."""
+def parent_chain(project: Project | None, clip: Clip) -> list[Clip]:
+    """The layers `clip` follows, the topmost parent first (cycles are cut)."""
+    chain: list[Clip] = []
+    if project is None:
+        return chain
+    seen = {clip.id}
+    current = clip
+    while current.parent:
+        parent = project.find_clip(current.parent)
+        if parent is None or parent.id in seen:
+            break
+        chain.append(parent)
+        seen.add(parent.id)
+        current = parent
+    chain.reverse()
+    return chain
+
+
+def would_loop(project: Project, clip: Clip, parent_id: str) -> bool:
+    """True if making `parent_id` the parent of `clip` would make a layer follow itself."""
+    if parent_id == clip.id:
+        return True
+    start = project.find_clip(parent_id)
+    seen = set()
+    while start is not None and start.id not in seen:
+        if start.id == clip.id:
+            return True
+        seen.add(start.id)
+        start = project.find_clip(start.parent)
+    return False
+
+
+def _apply(tr: QTransform, clip: Clip, local: float, width: int, height: int, k: float, dx: float, dy: float,
+           scale: float, rotation: float) -> None:
+    """Adds one layer's own transform (position, rotation, 3D, scale, anchor) to `tr`."""
     t = clip.transform
-    tr = QTransform()
-    tr.translate(width / 2 + value_at(t.x, local) * k + dx * width, height / 2 + value_at(t.y, local) * k + dy * width)
+    tr.translate(value_at(t.x, local) * k + dx * width, value_at(t.y, local) * k + dy * width)
     tr.rotate(value_at(t.rotation, local) + rotation)
     tilt, turn = value_at(t.rot_x, local), value_at(t.rot_y, local)
     distance = max(width, height) * 1.4  # the farther away the viewer, the weaker the perspective
@@ -60,18 +100,106 @@ def layer_transform(width: int, height: int, k: float, clip: Clip, local: float,
         tr.rotate(turn, Qt.Axis.YAxis, distance)
     s = value_at(t.scale, local) / 100 * scale
     tr.scale(s, s)
+    ax, ay = value_at(t.anchor_x, local), value_at(t.anchor_y, local)
+    if ax or ay:
+        tr.translate(-ax * k, -ay * k)
+
+
+def layer_transform(width: int, height: int, k: float, clip: Clip, local: float, dx: float = 0.0, dy: float = 0.0,
+                    scale: float = 1.0, rotation: float = 0.0, project: Project | None = None) -> QTransform:
+    """Where a layer's own coordinates (centered on 0, 0) go on the canvas. dx, dy: fractions of the width.
+    With `project`, the layer follows its parents (their transforms are applied first, as in After Effects)."""
+    tr = QTransform()
+    tr.translate(width / 2, height / 2)
+    for parent in parent_chain(project, clip):
+        _apply(tr, parent, min(max(clip.start + local - parent.start, 0.0), parent.duration), width, height, k, 0, 0, 1.0, 0.0)
+    _apply(tr, clip, local, width, height, k, dx, dy, scale, rotation)
     return tr
 
 
-def _layer(canvas: QImage, clip: Clip, local: float, ctx: effects.Context, k: float, frame_for: FrameFor) -> None:
+def _pictures(clip: Clip, local: float, frame_for: FrameFor) -> FrameFor:
+    """The picture of a media clip is fetched once, so a layer drawn several times (motion blur) does not decode it again."""
+    if clip.type != "media":
+        return frame_for
+    picture = frame_for(clip, local)
+    return lambda _clip, _local: picture
+
+
+def _layer_image(clip: Clip, local: float, ctx: effects.Context, k: float, frame_for: FrameFor, project: Project) -> QImage:
+    """The layer drawn on its own transparent image (motion blur and picture effects done), without opacity and blend mode."""
+    width, height = ctx.width, ctx.height
+    frame_for = _pictures(clip, local, frame_for)
+    samples = [(ctx, local)]
+    if clip.motion_blur > 0.5:
+        shutter = min(clip.motion_blur, 720.0) / 360.0 / project.fps  # seconds the shutter stays open
+        count = 9
+        samples = []
+        for i in range(count):
+            offset = (i / (count - 1) - 0.5) * shutter
+            samples.append((ctx.at(ctx.time + offset), local + offset))
+    transforms = []
+    for sctx, slocal in samples:
+        dx, dy, scale, rotation = effects.geometry(clip.effects, sctx, clip, slocal)
+        transforms.append(layer_transform(width, height, k, clip, slocal, dx, dy, scale, rotation, project))
+    if len(transforms) > 1 and all(t == transforms[0] for t in transforms):
+        transforms = transforms[:1]  # nothing moves: no blur needed
+
+    def draw(transform: QTransform) -> QImage:
+        image = QImage(width, height, effects.PREMULTIPLIED)
+        image.fill(Qt.GlobalColor.transparent)
+        p = QPainter(image)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.setTransform(transform)
+        _content(p, clip, local, ctx, k, frame_for)
+        p.end()
+        return image
+
+    if len(transforms) == 1:
+        layer = draw(transforms[0])
+    else:  # the average of the in-between positions
+        total = None
+        for transform in transforms:
+            frame = draw(transform)
+            part = effects.view(frame).astype(np.uint16)
+            total = part if total is None else total + part
+        layer = effects.to_image((total // len(transforms)).astype(np.uint8))
+    if effects.has_pixel_effects(clip.effects):
+        layer = effects.apply_pixel(layer, clip.effects, ctx, clip, local)
+    return layer
+
+
+def _matte_factor(matte_image: QImage, mode: str, opacity: float) -> np.ndarray:
+    """0..255 per pixel (uint16): how much of the matted layer stays."""
+    a = effects.view(effects.to_premultiplied(matte_image))
+    if mode.startswith("luma"):
+        factor = (a[..., 0].astype(np.uint16) * 29 + a[..., 1].astype(np.uint16) * 150 + a[..., 2].astype(np.uint16) * 77) >> 8
+    else:
+        factor = a[..., 3].astype(np.uint16)
+    if mode.endswith("_inv"):
+        factor = 255 - factor
+    return (factor * int(round(opacity * 256))) >> 8
+
+
+def _layer(canvas: QImage, clip: Clip, local: float, ctx: effects.Context, k: float, frame_for: FrameFor,
+           matte: Clip | None = None, time: float = 0.0) -> None:
     width, height = canvas.width(), canvas.height()
+    project = ctx.project
     opacity = min(1.0, max(0.0, value_at(clip.transform.opacity, local) / 100))
-    dx, dy, scale, rotation = effects.geometry(clip.effects, ctx, clip, local)
-    transform = layer_transform(width, height, k, clip, local, dx, dy, scale, rotation)
     blend = BLEND_MODES.get(clip.blend)
     pixel_effects = effects.has_pixel_effects(clip.effects)
 
-    if not pixel_effects and blend is None:  # the simple case: draw straight onto the canvas
+    matte_image = None
+    matte_opacity = 1.0
+    if matte is not None and matte.type not in ("adjust", "null"):
+        if not (matte.start <= time < matte.end):
+            return  # the matte is not there: nothing shows
+        mlocal = time - matte.start
+        matte_image = _layer_image(matte, mlocal, ctx, k, frame_for, project)
+        matte_opacity = min(1.0, max(0.0, value_at(matte.transform.opacity, mlocal) / 100))
+
+    if not pixel_effects and blend is None and clip.motion_blur <= 0.5 and matte_image is None:  # the simple case
+        dx, dy, scale, rotation = effects.geometry(clip.effects, ctx, clip, local)
+        transform = layer_transform(width, height, k, clip, local, dx, dy, scale, rotation, project)
         p = QPainter(canvas)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         p.setOpacity(opacity)
@@ -80,15 +208,12 @@ def _layer(canvas: QImage, clip: Clip, local: float, ctx: effects.Context, k: fl
         p.end()
         return
 
-    layer = QImage(width, height, effects.PREMULTIPLIED)
-    layer.fill(Qt.GlobalColor.transparent)
-    p = QPainter(layer)
-    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    p.setTransform(transform)
-    _content(p, clip, local, ctx, k, frame_for)
-    p.end()
-    if pixel_effects:
-        layer = effects.apply_pixel(layer, clip.effects, ctx, clip, local)
+    layer = _layer_image(clip, local, ctx, k, frame_for, project)
+    if matte_image is not None:
+        a = effects.view(layer).copy()
+        factor = _matte_factor(matte_image, clip.matte, matte_opacity)
+        a = ((a.astype(np.uint16) * factor[..., None]) // 255).astype(np.uint8)
+        layer = effects.to_image(a)
     p = QPainter(canvas)
     p.setOpacity(opacity)
     if blend is not None:
@@ -140,7 +265,7 @@ def _adjust(canvas: QImage, clip: Clip, local: float, ctx: effects.Context, k: f
         result.fill(QColor(ctx.project.background))
         p = QPainter(result)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.setTransform(layer_transform(width, height, k, clip, local, dx, dy, scale, rotation))
+        p.setTransform(layer_transform(width, height, k, clip, local, dx, dy, scale, rotation, ctx.project))
         p.drawImage(QRectF(-width / 2, -height / 2, width, height), canvas)
         p.end()
     if effects.has_pixel_effects(clip.effects):

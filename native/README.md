@@ -43,6 +43,7 @@ from itself (`CCEditz.exe --segment ...`) and finds ffmpeg in its `ffmpeg` folde
 | `fx.py` | Animation presets (intros, effects on every beat, speed ramps). They only write ordinary keyframes |
 | `captions.py` | Speech to text with word timestamps (faster-whisper, local) and turning words into styled text clips |
 | `youtube.py` | YouTube search and download with yt-dlp |
+| `ui/gizmo.py` | The handles in the preview (move, scale, rotate, anchor), click-to-select |
 | `ui/` | Project list, editor window, timeline, media browser, effect controls, dialogs |
 
 Projects are saved automatically as JSON in `%APPDATA%\CCEditz\projects`. They reference your media files
@@ -75,6 +76,35 @@ by path (nothing is copied), so keep the files where they are.
   selects several, `F9` toggles easy ease, `J` / `K` jump between keyframes.
 * **Layers**: `+ Solid`, `+ Text` and `+ Adjust` (an adjustment layer applies its effects to everything below it).
 * `Space` plays and pauses, `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo.
+
+### Control it like After Effects
+
+Everything below writes ordinary properties and keyframes, so it can be undone, keyframed and typed in by number.
+
+* **Handles in the preview**: the selected layer has a box. Drag inside to move (`Shift`: one axis), a corner to scale around the
+  anchor, the round handle above the box to rotate (`Shift`: 15° steps). `Alt` + drag the yellow cross-hair moves the **anchor point
+  without moving the picture** (pan behind). A click on another layer in the picture selects it. A property that is animated gets
+  a keyframe at the playhead. Turn the handles off with *Handles* above the preview.
+* **Anchor point**: *Anchor X / Y* in the Clip tab: position, scale, rotation and 3D tilt / turn all act around it. Keyframable.
+* **Parenting and null objects**: *+ Null* adds an invisible layer. *Clip → Layer controls → Parent* makes a layer follow the
+  position, rotation and scale of another one (chains work, loops are refused), so one null can drive a whole rig or camera move.
+* **Track mattes**: *Layer controls → Track matte*: cut a layer out with another layer's shape (alpha) or brightness (luma),
+  optionally inverted. The matte layer is hidden itself. Text as an alpha matte shows the video only inside the letters.
+* **Motion blur**: *Layer controls → Motion blur* is the shutter angle (180° = the film look). Fast keyframed moves, parented
+  moves and camera effects get a real in-between blur (9 sub-frames), in the preview and the export.
+* **Layer switches**: your own *Name*, *Visible* (the eye), *Solo*, *Lock* (cannot be moved, trimmed, split or deleted) and *Mute*
+  (no sound, also in the export). Hidden layers are dimmed in the timeline and not exported.
+* **Easing**: besides *Ease* (F9), *Linear* and *Hold*, *More ▾* in the timeline bar has *Ease in*, *Ease out*, *Snap* (expo),
+  *Overshoot*, *Anticipate*, *Bounce*, *Elastic*, edit-friendly bezier presets, and *Custom curve…* (a cubic bezier, like the AE graph
+  editor; y may leave 0..1 for overshoot). It applies to the selected keyframes. Round keys are eased, diamonds linear, squares hold.
+* **Expressions**: *Clip → Expressions*: **Wiggle** (smooth random movement: size and speed) on any property, and **Loop**
+  (cycle, ping-pong, offset) that repeats the keyframes after the last one. Deterministic, so preview and export match.
+* **Animated effects**: in the FX tab the *Amount* of every effect has a stopwatch and keyframes like any property.
+* **Markers and work area**: `M` adds / removes a marker at the playhead (the timeline snaps to it, `,` and `.` jump between
+  markers). `B` / `N` set the start / end of the **work area** (`Shift+B` clears it): playback stops at its end and *Export*
+  renders only that part, with its sound. Right-click the timeline for these.
+* **Copy, paste, duplicate**: `Ctrl+C` / `Ctrl+V` (at the playhead, links between pasted layers are kept), `Ctrl+D` duplicates
+  after the clip, `Ctrl+Shift+V` pastes the effects of the copied clip onto the selection.
 
 ### Edit like a TikTok editor
 

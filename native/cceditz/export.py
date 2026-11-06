@@ -48,6 +48,7 @@ class FrameRenderer:
 
     def __init__(self, project: Project, size: tuple[int, int]) -> None:
         self.project, self.size = project, size
+        self.first = round(project.work_range()[0] * project.fps)  # (frame 0 of the export = the start of the work area)
         self.feeds: dict[str, Feed] = {}
         self.images: dict[str, QImage] = {}
 
@@ -69,7 +70,7 @@ class FrameRenderer:
 
     def frame(self, n: int) -> QImage:
         project = self.project
-        t = n / project.fps
+        t = (n + self.first) / project.fps
         for clip in project.clips():  # start decoders a little before they are needed, stop finished ones
             asset = project.asset(clip.asset_id) if clip.type == "media" else None
             if asset is None or asset.kind != "video":
@@ -137,10 +138,10 @@ class Exporter(QThread):
         labels: list[str] = []
         for clip in project.clips():
             asset = project.asset(clip.asset_id) if clip.type == "media" else None
-            if asset is None or not (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio)):
+            if asset is None or clip.muted or not (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio)):
                 continue
             i = len(labels) + 1
-            delay = round(clip.start * 1000)
+            delay = round(clip.start * 1000)  # (the work area is cut out of the mix at the end)
             if remap.is_plain(clip):
                 inputs += ["-i", asset.path]
                 trim = f"atrim=start={clip.source_in:.6f}:duration={clip.duration:.6f},asetpts=PTS-STARTPTS,"
@@ -157,7 +158,9 @@ class Exporter(QThread):
             labels.append(f"[a{i}]")
         if not labels:
             return inputs, ["-map", "0:v", "-an"]
-        filters.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0:duration=longest[aout]")
+        start = project.work_range()[0]
+        cut = f",atrim=start={start:.6f},asetpts=PTS-STARTPTS" if start > 1e-6 else ""
+        filters.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0:duration=longest{cut}[aout]")
         return inputs, ["-filter_complex", ";".join(filters), "-map", "0:v", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
 
     # --- the thread ---------------------------------------------------------------------------------
@@ -183,7 +186,8 @@ class Exporter(QThread):
 
     def _render(self, folder: Path) -> None:
         project = self.project
-        duration = project.duration()
+        first, last = project.work_range()
+        duration = last - first
         if duration <= 0:
             raise RuntimeError("The timeline is empty.")
         frames = max(1, round(duration * project.fps))

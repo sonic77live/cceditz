@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFontMetrics, QKeyEvent, QLinearGradient, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton, QSlider, QToolButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QMenu, QMessageBox, QPushButton, QSlider,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from .. import animation as an
 from .. import edit_ops as ops
@@ -34,6 +34,8 @@ KIND_COLORS = theme.CLIP_COLORS
 TEXT_COLOR = theme.CLIP_COLORS["text"]
 GUTTER = 96      # width of the lane labels on the left
 BEAT_COLOR = QColor(252, 211, 77, 46)
+MARKER_COLOR = QColor("#ff9f43")
+WORK_COLOR = QColor(76, 201, 255)
 
 
 @dataclass
@@ -73,6 +75,8 @@ class TimelineCanvas(QWidget):
         self.snap_line: float | None = None
         self.selected_keys: set[str] = set()
         self._drag: _Drag | None = None
+        self.clipboard: list[Clip] = []   # copied clips (Ctrl+C), pasted at the playhead with Ctrl+V
+        self.effects_clipboard: Clip | None = None
 
         self.setMinimumHeight(RULER_H + 5 * (LANE_H + GAP) + 24)
         self.setMouseTracking(True)
@@ -187,6 +191,7 @@ class TimelineCanvas(QWidget):
             p.fillRect(QRectF(0, self._lanes_top(), zero, len(self.project.tracks) * (LANE_H + GAP)), QColor(0, 0, 0, 90))
 
         self._paint_beats(p)
+        self._paint_markers_and_work_area(p)
         fm = QFontMetrics(p.font())
         selected = set(self.session.selected_ids)
         for lane, track in enumerate(self.project.tracks):
@@ -213,6 +218,7 @@ class TimelineCanvas(QWidget):
 
         self._paint_ruler(p)
         self._paint_beat_ticks(p)
+        self._paint_ruler_marks(p)
         self._paint_playhead(p)
 
     def _lane_name(self, lane: int) -> tuple[str, str]:
@@ -225,7 +231,7 @@ class TimelineCanvas(QWidget):
         if not counts:
             return f"Lane {lane + 1}", theme.LINE_STRONG
         kind = max(counts, key=counts.get)
-        names = {"video": "Video", "audio": "Music", "image": "Image", "text": "Text", "adjust": "Adjust", "solid": "Solid"}
+        names = {"video": "Video", "audio": "Music", "image": "Image", "text": "Text", "adjust": "Adjust", "solid": "Solid", "null": "Null"}
         return names.get(kind, kind.title()), KIND_COLORS.get(kind, theme.LINE_STRONG)
 
     def _paint_gutter(self, p: QPainter) -> None:
@@ -271,9 +277,15 @@ class TimelineCanvas(QWidget):
         if rect.right() < 0 or rect.left() > self.width():
             return
         body = rect.adjusted(0, 1, 0, -1)
+        if not clip.visible:  # hidden layers are dimmed
+            color.setAlpha(80)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(color)
         p.drawRoundedRect(body, 6, 6)
+        if clip.type == "null":  # a dashed outline: an invisible helper
+            p.setPen(QPen(QColor(255, 255, 255, 150), 1, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(body.adjusted(1, 1, -1, -1), 5, 5)
         if asset is not None and (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio)):
             self._paint_waveform(p, clip, asset, body)
         if rect.width() > 3 * HANDLE:
@@ -286,18 +298,32 @@ class TimelineCanvas(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(body.adjusted(1, 1, -1, -1), 5, 5)
         if clip.type == "text":
-            name = "T  " + clip.text.replace("\n", " ")
-        elif clip.type == "solid":
-            name = "Solid"
-        elif clip.type == "adjust":
-            name = "Adjustment layer"
+            name = "T  " + (clip.name or clip.text.replace("\n", " "))
+        elif clip.type in ("solid", "adjust", "null"):
+            name = ops.clip_label(self.project, clip)
         else:
-            name = asset.name if asset else "Missing media"
+            name = ops.clip_label(self.project, clip)
             if remap.has_map(clip):
                 name += "   ⏱ remap"
             elif not remap.is_plain(clip):
                 speed = clip.transform.speed
                 name += f"   ⏩ {speed.value:g}%" if not speed.keys else "   ⏩ ramp"
+        if clip.locked:
+            name = "(locked) " + name
+        if clip.muted:
+            name += "   [muted]"
+        if not clip.visible:
+            name = "(hidden) " + name
+        if clip.solo:
+            name += "   S"
+        if clip.parent and self.project.find_clip(clip.parent) is not None:
+            name += "   child of " + ops.clip_label(self.project, self.project.find_clip(clip.parent))
+        if clip.matte != "none" and self.project.find_clip(clip.matte_id) is not None:
+            name += "   [matte]"
+        if clip.motion_blur > 0.5:
+            name += "   [blur]"
+        if any(an.has_expression(p) for p in clip.transform.props()):
+            name += "   [wiggle/loop]"
         badge = len([e for e in clip.effects if e.enabled])
         label_width = max(0.0, rect.width() - 2 * HANDLE - 4 - (30 if badge else 0))
         text_rect = QRectF(rect.left() + HANDLE + 3, rect.top() + 1, label_width, LANE_H)
@@ -354,7 +380,7 @@ class TimelineCanvas(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#fcd34d") if selected else QColor("white"))
         r = 5.5
-        if ease == "ease":
+        if ease not in ("linear", "hold"):  # any eased key is round; the shape tells linear (diamond) and hold (square) apart
             p.drawEllipse(QPointF(x, y), r, r)
         elif ease == "hold":
             p.drawRect(QRectF(x - r + 1, y - r + 1, 2 * r - 2, 2 * r - 2))
@@ -381,6 +407,34 @@ class TimelineCanvas(QWidget):
             p.setFont(small)
             p.drawText(QPointF(x + 5, RULER_H - 9), label)
             n += 1
+
+    def _paint_markers_and_work_area(self, p: QPainter) -> None:
+        """Faint lines through the lanes at the markers, and the work area (what plays and exports) lit up."""
+        project = self.project
+        top, bottom = self.lane_top(0), self.lane_top(len(project.tracks)) - GAP
+        if project.work_out > project.work_in + 1e-6:
+            x0, x1 = self.x_of(project.work_in), self.x_of(project.work_out)
+            p.fillRect(QRectF(0, top, max(0.0, x0), bottom - top), QColor(0, 0, 0, 90))
+            p.fillRect(QRectF(max(0.0, x1), top, self.width(), bottom - top), QColor(0, 0, 0, 90))
+        p.setPen(QPen(QColor(255, 159, 67, 70), 1))
+        for m in project.markers:
+            x = self.x_of(m)
+            if 0 <= x <= self.width():
+                p.drawLine(QPointF(x, top), QPointF(x, bottom))
+
+    def _paint_ruler_marks(self, p: QPainter) -> None:
+        project = self.project
+        if project.work_out > project.work_in + 1e-6:
+            x0, x1 = self.x_of(project.work_in), self.x_of(project.work_out)
+            p.fillRect(QRectF(x0, RULER_H - 4, x1 - x0, 4), QColor(WORK_COLOR))
+            for x in (x0, x1):
+                p.fillRect(QRectF(x - 1, 0, 2, RULER_H), QColor(WORK_COLOR))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(MARKER_COLOR)
+        for m in project.markers:
+            x = self.x_of(m)
+            if -8 <= x <= self.width() + 8:
+                p.drawPolygon(QPolygonF([QPointF(x - 5, 0), QPointF(x + 5, 0), QPointF(x, 9)]))
 
     def _paint_beat_ticks(self, p: QPainter) -> None:
         """Small marks along the bottom of the ruler: beats (yellow), and the kicks (red) and snares (blue) above them."""
@@ -453,6 +507,9 @@ class TimelineCanvas(QWidget):
             self._drag = _Drag("band", x0=x, y0=y, base=base)
             return
         clip, part = hit
+        if clip.locked and not additive:  # a locked layer is only selected, never dragged
+            self.session.select(clip.id)
+            return
         if additive:  # Ctrl or Shift: add the clip to the selection or take it out
             self.session.toggle(clip.id)
             return
@@ -461,7 +518,7 @@ class TimelineCanvas(QWidget):
             self.session.select_many([*[i for i in ids if i != clip.id], clip.id])  # drag them all, this one leads
         else:
             self.session.select(clip.id)
-        group = [(c, c.start, self.project.lane_of(c.id)) for c in self.session.selected_clips] if part == "move" else []
+        group = [(c, c.start, self.project.lane_of(c.id)) for c in self.session.selected_clips if not c.locked] if part == "move" else []
         self._drag = _Drag(part, clip, x0=x, y0=y, start=clip.start, duration=clip.duration,
                            source_in=clip.source_in, prev_start=clip.start, speed0=copy.deepcopy(clip.transform.speed),
                            map0=copy.deepcopy(clip.transform.time_map),
@@ -662,6 +719,99 @@ class TimelineCanvas(QWidget):
             self.session.select(clip.id)
             self.session.commit()
 
+    def add_null(self) -> None:
+        clip = ops.add_null(self.project, self.playhead)
+        if clip:
+            self.session.select(clip.id)
+            self.session.commit()
+
+    def toggle_marker(self) -> None:
+        ops.toggle_marker(self.project, self.playhead, self.project.fps)
+        self.session.commit()
+
+    def jump_marker(self, direction: int) -> None:
+        half = 0.5 / self.project.fps
+        marks = sorted(self.project.markers)
+        target = next((m for m in (reversed(marks) if direction < 0 else marks)
+                       if (m < self.playhead - half if direction < 0 else m > self.playhead + half)), None)
+        if target is not None:
+            self.session.player.seek(self._frame(target))
+
+    def set_work_area(self, edge: str | None) -> None:
+        """B / N: the work area starts / ends at the playhead. Without an edge it is cleared."""
+        project = self.project
+        now = self._frame(self.playhead)
+        if edge == "in":
+            project.work_in = now
+            if project.work_out <= now + 1e-6:
+                project.work_out = max(project.duration(), now + 1.0)
+        elif edge == "out":
+            project.work_out = now
+            if project.work_in >= now - 1e-6:
+                project.work_in = 0.0
+        else:
+            project.work_in = project.work_out = 0.0
+        self.session.commit()
+
+    def copy_selected(self) -> None:
+        ids = self.session.selected_ids
+        if ids:
+            self.clipboard = ops.copy_clips(self.project, ids)
+            self.effects_clipboard = copy.deepcopy(self.session.selected_clip) if self.session.selected_clip else None
+
+    def paste(self, at: float | None = None) -> None:
+        pasted = ops.paste_clips(self.project, self.clipboard, self.playhead if at is None else at)
+        if pasted:
+            self.session.select_many([c.id for c in pasted])
+            self.session.commit()
+
+    def duplicate_selected(self) -> None:
+        """Ctrl+D: a copy of the selected clips right after them."""
+        chosen = self.session.selected_clips
+        if not chosen:
+            return
+        copies = ops.copy_clips(self.project, [c.id for c in chosen])
+        pasted = ops.paste_clips(self.project, copies, max(c.end for c in chosen))
+        if pasted:
+            self.session.select_many([c.id for c in pasted])
+            self.session.commit()
+
+    def paste_effects_to_selected(self) -> None:
+        source = self.effects_clipboard
+        targets = self.session.selected_clips
+        if source is None or not targets or not source.effects:
+            return
+        ops.paste_effects(source, targets)
+        self.session.commit()
+
+    def contextMenuEvent(self, e) -> None:
+        pos = e.pos()
+        hit = self._clip_at(pos.x(), pos.y())
+        if hit is not None and hit[0].id not in self.session.selected_ids:
+            self.session.select(hit[0].id)
+        has = bool(self.session.selected_ids)
+        menu = QMenu(self)
+        acts = {}
+        for key, label, on in (("copy", "Copy\tCtrl+C", has), ("paste", "Paste at playhead\tCtrl+V", bool(self.clipboard)),
+                               ("dup", "Duplicate\tCtrl+D", has),
+                               ("pfx", "Paste effects of the copied clip", bool(self.effects_clipboard and self.effects_clipboard.effects) and has),
+                               ("split", "Split at playhead\tS", has), ("del", "Delete\tDel", has)):
+            acts[key] = menu.addAction(label)
+            acts[key].setEnabled(on)
+        menu.addSeparator()
+        acts["marker"] = menu.addAction("Add / remove marker at playhead\tM")
+        acts["win"] = menu.addAction("Work area starts here\tB")
+        acts["wout"] = menu.addAction("Work area ends here\tN")
+        acts["wclear"] = menu.addAction("Clear the work area\tShift+B")
+        chosen = menu.exec(e.globalPos())
+        actions = {"copy": self.copy_selected, "paste": self.paste, "dup": self.duplicate_selected,
+                   "pfx": self.paste_effects_to_selected, "split": self.split, "del": self.delete_selected,
+                   "marker": self.toggle_marker, "win": lambda: self.set_work_area("in"),
+                   "wout": lambda: self.set_work_area("out"), "wclear": lambda: self.set_work_area(None)}
+        for key, act in acts.items():
+            if chosen is act:
+                actions[key]()
+
     def add_text(self) -> None:
         clip = ops.add_text(self.project, self.playhead)
         if clip:
@@ -678,7 +828,8 @@ class TimelineCanvas(QWidget):
             self.keys_selected.emit(0)
         else:
             for doomed in self.session.selected_ids:
-                ops.remove_clip(self.project, doomed)
+                if not (self.project.find_clip(doomed) and self.project.find_clip(doomed).locked):
+                    ops.remove_clip(self.project, doomed)
             self.session.select(None)
         self.session.commit()
 
@@ -711,6 +862,15 @@ class TimelineCanvas(QWidget):
         if key == Qt.Key.Key_A and e.modifiers() == Qt.KeyboardModifier.ControlModifier:  # select every clip
             self.session.select_many([c.id for c in self.project.clips()])
             return
+        if e.modifiers() == Qt.KeyboardModifier.ControlModifier and key in (Qt.Key.Key_C, Qt.Key.Key_V, Qt.Key.Key_D):
+            {Qt.Key.Key_C: self.copy_selected, Qt.Key.Key_V: self.paste, Qt.Key.Key_D: self.duplicate_selected}[key]()
+            return
+        if e.modifiers() == (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier) and key == Qt.Key.Key_V:
+            self.paste_effects_to_selected()
+            return
+        if e.modifiers() == Qt.KeyboardModifier.ShiftModifier and key == Qt.Key.Key_B:
+            self.set_work_area(None)
+            return
         if e.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
             return super().keyPressEvent(e)
         step = 1 / self.project.fps
@@ -728,6 +888,16 @@ class TimelineCanvas(QWidget):
             self.jump_to_key(1)
         elif key == Qt.Key.Key_F9:
             self.set_ease()
+        elif key == Qt.Key.Key_M:
+            self.toggle_marker()
+        elif key == Qt.Key.Key_B:
+            self.set_work_area("in")
+        elif key == Qt.Key.Key_N:
+            self.set_work_area("out")
+        elif key == Qt.Key.Key_Comma:
+            self.jump_marker(-1)
+        elif key == Qt.Key.Key_Period:
+            self.jump_marker(1)
         elif key == Qt.Key.Key_Space:
             self.session.player.toggle()
         else:
@@ -826,6 +996,8 @@ class TimelinePanel(QWidget):
         bar.addWidget(button("+ Solid", self.canvas.add_solid, "Add a solid color at the playhead"))
         bar.addWidget(button("+ Text", self.canvas.add_text, "Add a text clip at the playhead"))
         bar.addWidget(button("+ Adjust", self.canvas.add_adjustment, "Add an adjustment layer: its effects apply to everything below it"))
+        bar.addWidget(button("+ Null", self.canvas.add_null, "Add a null object: an invisible layer. Make other layers its children "
+                                                              "(Clip tab → Layer controls → Parent) and move, rotate or scale them together"))
         still = QToolButton()
         still.setText("Still  ▾")
         still.setObjectName("menuButton")
@@ -851,6 +1023,22 @@ class TimelinePanel(QWidget):
             button("Linear", lambda: self.canvas.set_ease("linear")),
             button("Hold", lambda: self.canvas.set_ease("hold"), "Jump to the next value"),
         ]
+        more = QToolButton()
+        more.setText("More ▾")
+        more.setObjectName("menuButton")
+        more.setToolTip("More easing curves: ease in / out, snap, overshoot, bounce, elastic, or your own curve")
+        more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        more.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        more_menu = QMenu(more)
+        for kind, label in an.EASES.items():
+            if kind not in ("linear", "ease", "hold"):
+                more_menu.addAction(label).triggered.connect(lambda _=False, k=kind: self.canvas.set_ease(k))
+        more_menu.addSeparator()
+        for label, spec in an.BEZIER_PRESETS.items():
+            more_menu.addAction(label).triggered.connect(lambda _=False, s=spec: self.canvas.set_ease(s))
+        more_menu.addAction("Custom curve…").triggered.connect(self._custom_curve)
+        more.setMenu(more_menu)
+        self.key_buttons.append(more)
         for b in self.key_buttons:
             bar.addWidget(b)
         bar.addSpacing(4)
@@ -897,6 +1085,20 @@ class TimelinePanel(QWidget):
 
         self.canvas.keys_selected.connect(self._keys_selected)
         self._keys_selected(0)
+
+    def _custom_curve(self) -> None:
+        text, ok = QInputDialog.getText(self, "Custom easing curve",
+                                        "Four numbers like CSS cubic-bezier(x1, y1, x2, y2).\nx between 0 and 1; y can go past 0..1 "
+                                        "for overshoot.\n0.25 0.1 0.25 1 = smooth, 0.9 0 0.1 1 = whip, 0.3 1.6 0.5 1 = overshoot:",
+                                        text="0.9 0 0.1 1")
+        if not ok:
+            return
+        try:
+            x1, y1, x2, y2 = (float(v) for v in text.replace(",", " ").split())
+        except ValueError:
+            QMessageBox.information(self, "Custom curve", "Please enter four numbers, for example: 0.9 0 0.1 1")
+            return
+        self.canvas.set_ease(an.bezier_spec(x1, y1, x2, y2))
 
     def _keys_toggled(self, on: bool) -> None:
         self.canvas.show_keys = on

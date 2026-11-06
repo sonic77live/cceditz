@@ -337,7 +337,7 @@ class AudioEngine(QObject):
         acc = np.zeros((frames, 2), dtype=np.float32)
         for clip in project.clips():
             asset = project.asset(clip.asset_id) if clip.type == "media" else None
-            if asset is None or not (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio)):
+            if asset is None or clip.muted or not (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio)):
                 continue
             if end < clip.start - 0.5 or t > clip.end + 1:
                 if clip.id in self._readers:
@@ -425,12 +425,16 @@ class Player(QObject):
     def toggle(self) -> None:
         self.pause() if self.playing else self.play()
 
+    def play_range(self) -> tuple[float, float]:
+        """Where playback runs: the work area, or the whole edit."""
+        return self.project.work_range()
+
     def play(self) -> None:
-        duration = self.project.duration()
+        first, duration = self.play_range()
         if duration <= 0:
             return
-        if self.time >= duration:
-            self.time = 0.0
+        if self.time >= duration - 1e-6:
+            self.time = first
         self.playing = True
         self.engine.playing = True
         self._begin(self.time)
@@ -474,7 +478,7 @@ class Player(QObject):
         return self._t0 + _time.perf_counter() - self._wall_start
 
     def _tick(self) -> None:
-        duration = self.project.duration()
+        duration = self.play_range()[1]
         self.time = min(self._clock(), duration)
         if self.time >= duration:
             self.pause()

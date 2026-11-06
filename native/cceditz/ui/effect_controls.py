@@ -4,7 +4,8 @@ blends and fits, its sound, and one-click keyframe presets."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QMessageBox, QSlider, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QSlider, QToolButton,
+                               QVBoxLayout, QWidget)
 
 from .controls import ChipGroup, Segmented
 from .cutout_panel import CutoutSection
@@ -13,13 +14,13 @@ from .scrub import ScrubField
 from .. import animation as an
 from .. import edit_ops as ops
 from .. import fx, remap
-from ..compositor import BLEND_MODES, FIT_MODES
+from ..compositor import BLEND_MODES, FIT_MODES, would_loop
 from ..session import Session
 from . import theme
 from .widgets import ColorButton, NumberField, Section, button, muted, panel_layout, scroll_area, set_dot
 
 
-SLIDER_RANGE = {"x": (-2000, 2000), "y": (-2000, 2000), "scale": (0, 200), "rotation": (-180, 180), "opacity": (0, 100),
+SLIDER_RANGE = {"x": (-2000, 2000), "y": (-2000, 2000), "anchor_x": (-1000, 1000), "anchor_y": (-1000, 1000), "scale": (0, 200), "rotation": (-180, 180), "opacity": (0, 100),
                 "rot_x": (-180, 180), "rot_y": (-180, 180), "speed": (0, 200)}
 
 
@@ -106,6 +107,7 @@ class EffectControls(QWidget):
         super().__init__()
         self.session = session
         self._loading = False
+        self._layer_key = None
 
         outer = panel_layout(self, "Clip")
         self.empty = muted("Select a clip on the timeline to edit its properties.", wrap=True)
@@ -119,7 +121,7 @@ class EffectControls(QWidget):
         self.rows = {name: _PropRow(name, label, unit, lo, hi, self) for name, label, unit, lo, hi in an.PROPS}
 
         transform = Section("Transform")
-        for name in ("x", "y", "scale", "rotation", "opacity"):
+        for name in ("anchor_x", "anchor_y", "x", "y", "scale", "rotation", "opacity"):
             transform.body.addWidget(self.rows[name])
         column.addWidget(transform)
         self.speed_section = Section("Speed")
@@ -166,6 +168,9 @@ class EffectControls(QWidget):
         self.layer_section.body.addWidget(self.layer_note)
         column.addWidget(self.layer_section)
 
+        self._build_layer_controls(column)
+        self._build_expressions(column)
+
         self.cutout = CutoutSection(session)
         column.addWidget(self.cutout)
 
@@ -196,6 +201,176 @@ class EffectControls(QWidget):
             signal.connect(self.refresh)
         session.player.time_changed.connect(self.refresh)
         self.refresh()
+
+    # --- layer controls: name, eye, solo, parent, motion blur, track matte --------------------------------------
+
+    def _build_layer_controls(self, column: QVBoxLayout) -> None:
+        self.controls_section = Section("Layer controls")
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("Name")
+        self.name_edit.editingFinished.connect(lambda: self._set_attr("name", self.name_edit.text().strip()))
+        self.controls_section.row("Name", self.name_edit)
+        switches = QWidget()
+        line = QHBoxLayout(switches)
+        line.setContentsMargins(0, 0, 0, 0)
+        self.visible_box = QCheckBox("Visible")
+        self.visible_box.setToolTip("The eye: a hidden layer is not drawn (and not exported)")
+        self.visible_box.toggled.connect(lambda on: self._set_attr("visible", bool(on)))
+        self.solo_box = QCheckBox("Solo")
+        self.solo_box.setToolTip("While any layer is soloed, only soloed layers are drawn")
+        self.solo_box.toggled.connect(lambda on: self._set_attr("solo", bool(on)))
+        self.lock_box = QCheckBox("Lock")
+        self.lock_box.setToolTip("A locked layer cannot be moved, trimmed, split or deleted by accident")
+        self.lock_box.toggled.connect(lambda on: self._set_attr("locked", bool(on)))
+        self.mute_box = QCheckBox("Mute")
+        self.mute_box.setToolTip("The speaker: no sound from this layer")
+        self.mute_box.toggled.connect(lambda on: self._set_attr("muted", bool(on)))
+        for box in (self.visible_box, self.solo_box, self.lock_box, self.mute_box):
+            box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            line.addWidget(box)
+        line.addStretch(1)
+        self.controls_section.row("Switches", switches)
+        self.parent_box = QComboBox()
+        self.parent_box.setToolTip("This layer follows the position, rotation and scale of its parent (use a Null for rigs)")
+        self.parent_box.activated.connect(lambda _: self._set_parent(self.parent_box.currentData() or ""))
+        self.controls_section.row("Parent", self.parent_box)
+        self.blur_field = NumberField(0, 720, 0, 0, " °")
+        self.blur_field.setToolTip("Motion blur: the shutter angle. 0 = off, 180 = the usual film look, 360 = a full frame")
+        self.blur_field.valueChanged.connect(lambda v: self._set_attr("motion_blur", float(v), "motion_blur"))
+        self.blur_row = self.controls_section.row("Motion blur", self.blur_field)
+        self.matte_box = QComboBox()
+        for key, label in (("none", "No matte"), ("alpha", "Alpha matte"), ("alpha_inv", "Inverted alpha matte"),
+                           ("luma", "Luma matte"), ("luma_inv", "Inverted luma matte")):
+            self.matte_box.addItem(label, key)
+        self.matte_box.activated.connect(lambda _: self._set_matte())
+        self.matte_layer_box = QComboBox()
+        self.matte_layer_box.activated.connect(lambda _: self._set_matte())
+        self.matte_row = self.controls_section.row("Track matte", self.matte_box)
+        self.matte_layer_row = self.controls_section.row("Matte layer", self.matte_layer_box)
+        self.matte_note = muted("The matte layer is hidden and cuts this layer out by its shape (alpha) or brightness (luma): "
+                                "text or a shape as the matte shows video only inside the letters.", wrap=True)
+        self.controls_section.body.addWidget(self.matte_note)
+        column.addWidget(self.controls_section)
+
+    def _refresh_layer_controls(self, clip, clips, visual: bool) -> None:
+        project = self.session.project
+        many = len(clips) > 1
+        self.name_edit.setEnabled(not many)
+        if not self.name_edit.hasFocus():
+            self.name_edit.setText(clip.name if not many else "")
+        self.visible_box.setChecked(all(c.visible for c in clips))
+        self.solo_box.setChecked(any(c.solo for c in clips))
+        self.lock_box.setChecked(all(c.locked for c in clips))
+        self.mute_box.setChecked(all(c.muted for c in clips))
+        self.mute_box.setVisible(all(self._kinds(c)[2] for c in clips))
+        choices = ops.layer_choices(project, clip.id)
+        key = (clip.id, clip.parent, clip.matte_id, tuple(choices), tuple(c.id for c in clips))
+        if key != self._layer_key:  # (the lists are rebuilt only when something they show has changed)
+            self._layer_key = key
+            for combo, current, none in ((self.parent_box, clip.parent, "None"), (self.matte_layer_box, clip.matte_id, "Choose a layer…")):
+                combo.blockSignals(True)
+                combo.clear()
+                combo.addItem(none, "")
+                for cid, label in choices:
+                    if combo is self.parent_box and any(would_loop(project, c, cid) for c in clips):
+                        continue
+                    combo.addItem(label, cid)
+                combo.setCurrentIndex(max(0, combo.findData(current)))
+                combo.blockSignals(False)
+        self.matte_box.setCurrentIndex(max(0, self.matte_box.findData(clip.matte)))
+        self.blur_field.setValue(clip.motion_blur)
+        drawn = visual and clip.type != "adjust"
+        self.blur_row.setVisible(drawn)
+        self.matte_row.setVisible(drawn)
+        self.matte_layer_row.setVisible(drawn and clip.matte != "none")
+        self.matte_note.setVisible(drawn and clip.matte != "none")
+
+    def _set_parent(self, parent_id: str) -> None:
+        if self._loading:
+            return
+        project = self.session.project
+        changed = False
+        for clip in self.session.selected_clips:
+            if parent_id and would_loop(project, clip, parent_id):
+                continue
+            if clip.parent != parent_id:
+                clip.parent = parent_id
+                changed = True
+        if changed:
+            self.session.commit()
+
+    def _set_matte(self) -> None:
+        if self._loading:
+            return
+        mode, layer = self.matte_box.currentData(), self.matte_layer_box.currentData() or ""
+        changed = False
+        for clip in self.session.selected_clips:
+            if clip.type in ("adjust", "null") or layer == clip.id:
+                continue
+            if mode == "none":
+                new = ("none", "")
+            else:
+                new = (mode, layer or clip.matte_id)
+            if (clip.matte, clip.matte_id) != new:
+                clip.matte, clip.matte_id = new
+                changed = True
+        if changed:
+            self.session.commit()
+        else:
+            self.refresh()
+
+    # --- expressions: wiggle and loop --------------------------------------------------------------------------
+
+    EXPRESSION_PROPS = [p for p in an.PROPS if p[0] not in ("speed", "time_map")]
+
+    def _build_expressions(self, column: QVBoxLayout) -> None:
+        self.expr_section = Section("Expressions (wiggle & loop)", expanded=False)
+        self.expr_prop = QComboBox()
+        for name, label, unit, *_ in self.EXPRESSION_PROPS:
+            self.expr_prop.addItem(f"{label} ({unit})" if unit else label, name)
+        self.expr_prop.activated.connect(lambda _: self._refresh_expressions(self.session.selected_clip))
+        self.expr_section.row("Property", self.expr_prop)
+        self.wiggle_amp = NumberField(0, 5000, 0, 1, "", 1.0, slider=False)
+        self.wiggle_amp.setToolTip("How far the value wanders, in the unit of the property")
+        self.wiggle_amp.valueChanged.connect(lambda v: self._set_expression("amp", float(v)))
+        self.expr_section.row("Wiggle size", self.wiggle_amp, False)
+        self.wiggle_freq = NumberField(0, 30, 0, 2, " /s", 0.1)
+        self.wiggle_freq.setToolTip("Wiggles per second. Both numbers above 0 turn the wiggle on")
+        self.wiggle_freq.valueChanged.connect(lambda v: self._set_expression("freq", float(v)))
+        self.expr_section.row("Wiggle speed", self.wiggle_freq)
+        self.loop_box = QComboBox()
+        for key, label in (("none", "No loop"), ("cycle", "Cycle (repeat)"), ("pingpong", "Ping-pong (back and forth)"),
+                           ("offset", "Offset (keep going)")):
+            self.loop_box.addItem(label, key)
+        self.loop_box.activated.connect(lambda _: self._set_expression("loop", self.loop_box.currentData()))
+        self.expr_section.row("Loop keys", self.loop_box)
+        self.expr_section.body.addWidget(muted("Wiggle adds smooth random movement to a property. Loop repeats its "
+                                               "keyframes after the last one. Both work with or without keyframes.", wrap=True))
+        column.addWidget(self.expr_section)
+
+    def _refresh_expressions(self, clip) -> None:
+        if clip is None:
+            return
+        prop = getattr(clip.transform, self.expr_prop.currentData())
+        was, self._loading = self._loading, True
+        self.wiggle_amp.setValue(prop.wiggle_amp)
+        self.wiggle_freq.setValue(prop.wiggle_freq)
+        self.loop_box.setCurrentIndex(max(0, self.loop_box.findData(prop.loop)))
+        self._loading = was
+
+    def _set_expression(self, what: str, value) -> None:
+        if self._loading or self.session.selected_clip is None:
+            return
+        name = self.expr_prop.currentData()
+        for clip in self.session.selected_clips:
+            prop = getattr(clip.transform, name)
+            if what == "loop":
+                prop.loop = value
+            elif what == "amp":
+                an.set_wiggle(prop, amp=value)
+            else:
+                an.set_wiggle(prop, freq=value)
+        self.session.commit(f"{self.session.selected_id}:{name}:{what}")
 
     # --- presets section -----------------------------------------------------------------------------------------
 
@@ -242,7 +417,7 @@ class EffectControls(QWidget):
         """(runs in time, has a picture, has sound) for a clip."""
         asset = self.session.project.asset(clip.asset_id) if clip.type == "media" else None
         timed = asset is not None and asset.kind in ("video", "audio")
-        visual = clip.type != "adjust" and not (asset is not None and asset.kind == "audio")
+        visual = clip.type not in ("adjust", "null") and not (asset is not None and asset.kind == "audio")
         sounds = asset is not None and (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio))
         return timed, visual, sounds
 
@@ -278,13 +453,13 @@ class EffectControls(QWidget):
         asset = project.asset(clip.asset_id) if clip.type == "media" else None
         kinds = [self._kinds(c) for c in clips]
         timed, visual, sounds = (all(k[i] for k in kinds) for i in range(3))  # several clips: only what they all have
-        names = {"text": "Text", "solid": "Solid", "adjust": "Adjustment layer"}
+        names = {"text": "Text", "solid": "Solid", "adjust": "Adjustment layer", "null": "Null object"}
         if len(clips) > 1:
             self.header_name.setText(f"{len(clips)} clips selected")
             self.header_extra.setText("common properties")
             set_dot(self, theme.ACCENT)
         else:
-            self.header_name.setText(names.get(clip.type) or (asset.name[:30] if asset else "Clip"))
+            self.header_name.setText(clip.name[:30] if clip.name else names.get(clip.type) or (asset.name[:30] if asset else "Clip"))
             self.header_extra.setText(f"{clip.start:.1f}s \u2192 {clip.end:.1f}s")
             set_dot(self, theme.CLIP_COLORS.get(clip.type if clip.type != "media" else (asset.kind if asset else "video")))
 
@@ -318,6 +493,8 @@ class EffectControls(QWidget):
         self.volume.setValue(clip.volume * 100)
         self.fade_in.setValue(clip.fade_in)
         self.fade_out.setValue(clip.fade_out)
+        self._refresh_layer_controls(clip, clips, visual)
+        self._refresh_expressions(clip)
         self._loading = False
 
         local = self._local()

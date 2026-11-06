@@ -35,7 +35,7 @@ DANGER = "#ff5c6c"
 BEAT = "#fcd34d"
 
 CLIP_COLORS = {"video": "#5b5ce6", "audio": "#0e9f77", "image": "#d98a1c", "text": "#d12f80", "adjust": "#0e93ad",
-               "solid": "#64647a"}
+               "solid": "#64647a", "null": "#8b7cf6"}
 
 CHECK = (Path(__file__).parent / "check.svg").as_posix()
 
