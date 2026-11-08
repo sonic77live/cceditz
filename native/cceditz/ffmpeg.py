@@ -250,6 +250,8 @@ class AudioReader:
     """Decodes the sound of a file to 16 bit stereo at 44.1 kHz with one ffmpeg process."""
 
     def __init__(self, path: str, start: float) -> None:
+        self.start = max(0.0, start)  # the second of the file that sample 0 belongs to
+        self._position = 0  # the sample that `read` returns next
         self._chunks: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
         self._pending = b""
         self._stopped = threading.Event()
@@ -295,7 +297,20 @@ class AudioReader:
                 break
             self._pending += chunk
         data, self._pending = self._pending[:wanted], self._pending[wanted:]
+        self._position += len(data) // FRAME_BYTES
         return data
+
+    def read_at(self, index: int, frames: int) -> bytes:
+        """Up to `frames` sample frames from sample `index` on, without waiting. Sound the decoder delivers too late for
+        its moment is dropped, never played late: otherwise everything after it would stay late, and off the beat."""
+        behind = index - self._position
+        if behind > 0 and len(self.read(behind)) < behind * FRAME_BYTES:
+            return b""  # still not there; the next call catches up
+        return self.read(frames)
+
+    def ready(self) -> bool:
+        """True once there is sound to read (or the decoder has finished)."""
+        return bool(self._pending) or self.finished or not self._chunks.empty()
 
     def stop(self) -> None:
         _kill(self._process, self._stopped)

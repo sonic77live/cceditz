@@ -168,7 +168,7 @@ class Exporter(QThread):
             if asset is None or clip.muted or not (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio)):
                 continue
             i = len(labels) + 1
-            delay = round(clip.start * 1000)  # (the work area is cut out of the mix at the end)
+            delay = round(clip.start * ffmpeg.SAMPLE_RATE)  # in samples, so splits join exactly (the work area is cut out of the mix at the end)
             if remap.is_plain(clip):
                 inputs += ["-i", asset.path]
                 trim = f"atrim=start={clip.source_in:.6f}:duration={clip.duration:.6f},asetpts=PTS-STARTPTS,"
@@ -182,7 +182,7 @@ class Exporter(QThread):
             level = self._level_filter(clip)
             filters.append(
                 f"[{i}:a]{trim}volume={clip.volume},{level}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-                f"adelay={delay}:all=1[a{i}]")
+                f"adelay={delay}S:all=1[a{i}]")
             labels.append(f"[a{i}]")
         if not labels:
             return inputs, ["-map", "0:v", "-an"]

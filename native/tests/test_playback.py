@@ -132,6 +132,38 @@ class PlaybackTests(unittest.TestCase):
         for reader in engine._readers.values():
             reader.stop()
 
+    def test_a_late_decoder_does_not_make_the_sound_late(self):
+        """Sound that the decoder delivers after its moment is dropped: what follows stays on the beat (as in the export)."""
+        import wave
+
+        import numpy as np
+        rate = ffmpeg.SAMPLE_RATE
+        samples = np.zeros((rate * 3, 2), dtype=np.int16)
+        click = round(1.2 * rate)
+        samples[click : click + 64] = 20000
+        path = str(Path(self.folder.name if hasattr(self, "folder") else tempfile.mkdtemp()) / "click.wav")
+        with wave.open(path, "wb") as out:
+            out.setnchannels(2)
+            out.setsampwidth(2)
+            out.setframerate(rate)
+            out.writeframes(samples.tobytes())
+        asset = ffmpeg.probe(path)
+        p = Project(name="late")
+        p.assets.append(asset)
+        p.tracks[0].clips.append(Clip("media", 0.0, 3.0, asset_id=asset.id))
+        engine = AudioEngine()
+        self.assertFalse(engine._ready(p, 0.0))  # the decoder has only just been started: playback would wait
+        engine.mix(p, 0.0, 1024)                 # (it nevertheless began: nothing has been decoded yet)
+        for _ in range(200):
+            if engine._ready(p, 0.0):
+                break
+            time.sleep(0.01)
+        self.assertTrue(engine._ready(p, 0.0))
+        block = np.frombuffer(engine.mix(p, 1.1, 8192), dtype=np.int16).reshape(-1, 2)
+        for reader in engine._readers.values():
+            reader.stop()
+        self.assertEqual(int(np.argmax(np.abs(block[:, 0]))), click - round(1.1 * rate))  # to the sample
+
 
 if __name__ == "__main__":
     unittest.main()

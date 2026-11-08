@@ -317,6 +317,8 @@ class PreviewEngine(QObject):
 # --- Sound -------------------------------------------------------------------------------------------------
 
 CHUNK = 1024  # sample frames per write (about 23 ms)
+PREROLL = 1.0  # seconds before a clip starts that its sound begins to decode (headroom while 4K pictures decode too)
+START_WAIT = 1.0  # at most this long playback waits for the decoders, so that the first beats are not lost
 
 
 class AudioEngine(QObject):
@@ -336,6 +338,7 @@ class AudioEngine(QObject):
         self._project: Project | None = None
         self._t0 = 0.0
         self._written = 0
+        self._deadline = 0.0
 
     def start(self, project: Project, time: float) -> bool:
         from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
@@ -349,9 +352,9 @@ class AudioEngine(QObject):
         fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
         self._sink = QAudioSink(device, fmt, self)
         self._sink.setBufferSize(ffmpeg.SAMPLE_RATE * ffmpeg.FRAME_BYTES // 4)  # 250 ms
-        self._io = self._sink.start()
         self._project, self._t0, self._written = project, time, 0
-        self.active = True
+        self._deadline = _time.perf_counter() + START_WAIT
+        self.active = True  # (the clock stands still at `time` until the sink starts, see `_pump`)
         self._timer.start()
         self._pump()
         return True
@@ -370,7 +373,45 @@ class AudioEngine(QObject):
         """The timeline time that is being heard right now."""
         return self._t0 + self._sink.processedUSecs() / 1e6
 
+    def _sounding(self, project: Project) -> list[tuple[Clip, Asset]]:
+        """The clips that can be heard, with their files."""
+        found = []
+        for clip in project.clips():
+            asset = project.asset(clip.asset_id) if clip.type == "media" else None
+            if asset is not None and not clip.muted and (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio)):
+                found.append((clip, asset))
+        return found
+
+    def _reader(self, clip: Clip, asset: Asset, t: float) -> ffmpeg.AudioReader:
+        if clip.id not in self._readers:
+            offset = max(0.0, t - clip.start)  # playing from the middle of the clip
+            self._readers[clip.id] = ffmpeg.AudioReader(asset.path, clip.source_in + offset)
+        return self._readers[clip.id]
+
+    def _speed(self, clip: Clip, asset: Asset) -> speedaudio.SpeedAudio:
+        buffer = self._speeds.get(clip.id)
+        if buffer is None or buffer.key != speedaudio.signature(clip, asset):
+            buffer = self._speeds[clip.id] = speedaudio.SpeedAudio(clip, asset)
+        return buffer
+
+    def _ready(self, project: Project, t: float) -> bool:
+        """Starts the decoders of the clips heard from time `t` on; True once all of them have sound."""
+        ready = True
+        for clip, asset in self._sounding(project):
+            if clip.start - PREROLL <= t < clip.end:
+                if remap.is_plain(clip):
+                    ready = self._reader(clip, asset, t).ready() and ready
+                else:
+                    ready = self._speed(clip, asset).data is not None and ready
+        return ready
+
     def _pump(self) -> None:
+        if self._sink is None:
+            return
+        if self._io is None:  # the sound starts when the decoders have something, so it starts on time
+            if not self._ready(self._project, self._t0) and _time.perf_counter() < self._deadline:
+                return
+            self._io = self._sink.start()
         while self._io is not None and self._sink.bytesFree() >= CHUNK * ffmpeg.FRAME_BYTES:
             t = self._t0 + self._written / ffmpeg.SAMPLE_RATE
             self._io.write(self.mix(self._project, t, CHUNK))
@@ -381,32 +422,26 @@ class AudioEngine(QObject):
         rate = ffmpeg.SAMPLE_RATE
         end = t + frames / rate
         acc = np.zeros((frames, 2), dtype=np.float32)
-        for clip in project.clips():
-            asset = project.asset(clip.asset_id) if clip.type == "media" else None
-            if asset is None or clip.muted or not (asset.kind == "audio" or (asset.kind == "video" and asset.has_audio)):
-                continue
-            if end < clip.start - 0.5 or t > clip.end + 1:
+        for clip, asset in self._sounding(project):
+            if end < clip.start - PREROLL or t > clip.end + 1:
                 if clip.id in self._readers:
                     self._readers.pop(clip.id).stop()
                 continue
             if not remap.is_plain(clip):
+                buffer = self._speed(clip, asset)  # (also shortly before the clip: it loads in the background)
                 if end <= clip.start or t >= clip.end:
                     continue
-                buffer = self._speeds.get(clip.id)
-                if buffer is None or buffer.key != speedaudio.signature(clip, asset):
-                    buffer = self._speeds[clip.id] = speedaudio.SpeedAudio(clip, asset)
                 block = buffer.render(clip, t - clip.start, frames)
                 level = speedaudio.level_gain(clip, (t - clip.start) + np.arange(len(block)) / rate)
                 acc += block * (level[:, None] if isinstance(level, np.ndarray) else level) * clip.volume
                 continue
-            if clip.id not in self._readers:
-                offset = max(0.0, t - clip.start)  # playing from the middle of the clip
-                self._readers[clip.id] = ffmpeg.AudioReader(asset.path, clip.source_in + offset)
+            reader = self._reader(clip, asset, t)
             if end <= clip.start or t >= clip.end:
                 continue
             head = max(0, round((clip.start - t) * rate))  # silence before the clip starts inside this chunk
             count = min(frames - head, round((clip.end - max(t, clip.start)) * rate))
-            data = self._readers[clip.id].read(count)
+            wanted = clip.source_in + max(t, clip.start) - clip.start  # the second of the file that belongs here
+            data = reader.read_at(round((wanted - reader.start) * rate), count)
             if data:
                 samples = np.frombuffer(data, dtype=np.int16).reshape(-1, 2).astype(np.float32)
                 local = t + (head + np.arange(len(samples))) / rate - clip.start
