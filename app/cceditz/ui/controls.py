@@ -95,7 +95,7 @@ class ChipGroup(QWidget):
         self.group.setExclusive(True)
         self.chips: dict[str, QPushButton] = {}
         for name in names:
-            chip = QPushButton(name)
+            chip = QPushButton(name.replace("&", "&&"))  # (a single & would underline the next letter)
             chip.setObjectName("chip")
             chip.setCheckable(True)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)

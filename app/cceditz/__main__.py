@@ -8,6 +8,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import ffmpeg
+from .paths import FFMPEG_HINT
 from .ui.editor import EditorWindow, LogoTile
 from .ui.projects import ProjectsWindow
 from .ui.theme import apply_theme
@@ -27,7 +28,7 @@ def main() -> int:
 
     if not ffmpeg.ffmpeg_available():
         QMessageBox.critical(None, "CCEditz", "CCEditz needs ffmpeg and ffprobe.\n\nInstall them (for example with "
-                             "'winget install Gyan.FFmpeg') and start the app again.")
+                             f"'{FFMPEG_HINT}') and start the app again.")
         return 1
 
     projects = ProjectsWindow()
@@ -38,6 +39,11 @@ def main() -> int:
         editors.append(editor)
         editor.back.connect(editor.close)
         editor.closed.connect(lambda: (editors.remove(editor) if editor in editors else None, projects.refresh(), projects.show()))
+        if projects.pending_start == "beats":  # auto edit: the beat tools are where it starts
+            editor.right_tabs.setCurrentWidget(editor.beats_panel)
+        elif projects.pending_start == "youtube":
+            editor.rail_buttons[1].click()
+        projects.pending_start = ""
         projects.hide()
         editor.show()
 

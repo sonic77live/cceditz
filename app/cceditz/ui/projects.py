@@ -1,20 +1,19 @@
-"""The start window: your projects."""
+"""The start window: start a new edit, pick a style, or open a recent project."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtCore import QRectF
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMessageBox,
-                               QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QListWidget,
+                               QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import ffmpeg, storage
-from . import theme
+from . import icons, theme
 from .editor import LogoTile
 
-CARD_H = 104
+CARD_H = 96   # a project card: a tall thumbnail with the name beside it
 
 
 def _ago(stamp: float) -> str:
@@ -29,291 +28,457 @@ def _ago(stamp: float) -> str:
     days = int(seconds // 86400)
     if days == 1:
         return "yesterday"
-    return f"{days} days ago" if days < 14 else datetime.fromtimestamp(stamp).strftime("%d %b %Y")
+    if days < 7:
+        return f"{days} days ago"
+    if days < 14:
+        return "last week"
+    return datetime.fromtimestamp(stamp).strftime("%d %b %Y")
 
 
-class _Thumb(QWidget):
-    """The colored strip on the left of a project card."""
+def _length(seconds: float) -> str:
+    seconds = round(seconds)
+    return f"{seconds} s" if seconds < 60 else f"{seconds // 60} min" + (f" {seconds % 60} s" if seconds % 60 else "")
 
-    def __init__(self, seed: str, duration: str) -> None:
+
+def _font(px: int, weight: QFont.Weight = QFont.Weight.Normal, family: str = theme.UI_FONT) -> QFont:
+    f = QFont(family)
+    f.setPixelSize(px)
+    f.setWeight(weight)
+    return f
+
+
+class _ProjectCard(QWidget):
+    """A recent project: a small portrait thumbnail, the name and how long ago it was edited."""
+
+    def __init__(self, project) -> None:
         super().__init__()
-        self.setFixedWidth(96)
-        self._hue = sum(ord(c) for c in seed) * 37 % 360
-        self._duration = duration
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        g = QLinearGradient(0, 0, self.width() * 0.4, self.height())
-        g.setColorAt(0, QColor.fromHsl(self._hue, 140, 70))
-        g.setColorAt(1, QColor.fromHsl((self._hue + 30) % 360, 150, 28))
-        p.fillRect(self.rect(), g)
-        p.setPen(QColor(255, 255, 255, 13))
-        for x in range(-self.height(), self.width(), 16):
-            p.drawLine(x + self.height() // 4, self.height(), x + self.height(), 0)
-        p.setFont(QFont(theme.MONO_FONT, 8))
-        w = p.fontMetrics().horizontalAdvance(self._duration) + 12
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 166))
-        p.drawRoundedRect(8, self.height() - 26, w, 18, 5, 5)
-        p.setPen(QColor("white"))
-        p.drawText(8, self.height() - 26, w, 18, Qt.AlignmentFlag.AlignCenter, self._duration)
-
-
-def _card(project) -> QFrame:
-    card = QFrame()
-    card.setObjectName("projectCard")
-    card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-    card.setStyleSheet(f"QFrame#projectCard {{ background: {theme.SURFACE}; border: 1px solid {theme.LINE}; border-radius: 14px; }}"
-                       f"QFrame#projectCard QLabel {{ background: transparent; }}")
-    seconds = round(project.duration())
-    row = QHBoxLayout(card)
-    row.setContentsMargins(1, 1, 0, 1)
-    row.setSpacing(0)
-    row.addWidget(_Thumb(project.id + project.name, f"{seconds // 60}:{seconds % 60:02d}"))
-    text = QVBoxLayout()
-    text.setContentsMargins(16, 14, 12, 12)
-    name = QLabel(project.name)
-    name.setStyleSheet("font-weight: 700; font-size: 14px;")
-    size = QLabel(f"{project.width}×{project.height} · {project.fps} fps")
-    size.setObjectName("muted")
-    size.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 11.5px;")
-    edited = QLabel(f"Edited {_ago(project.updated_at)}")
-    edited.setObjectName("muted")
-    edited.setStyleSheet("font-size: 12px;")
-    text.addWidget(name)
-    text.addSpacing(2)
-    text.addWidget(size)
-    text.addSpacing(6)
-    text.addWidget(edited)
-    text.addStretch(1)
-    row.addLayout(text, 1)
-    return card
-
-
-STARTS = [("Phonk drift", "Zoom, shake, RGB split on every beat", 265, 300),
-          ("Ronaldo / sports", "Punchy colour, glow, sharp hits", 215, 190),
-          ("Movie trailer", "Letterbox, cool grade, grain", 200, 230),
-          ("Auto montage", "Drop clips, cut on the beat", 150, 180)]
-
-
-class _StartCard(QAbstractButton):
-    """A way to begin: a colored card with a name and one line about it."""
-
-    def __init__(self, name: str, sub: str, hue_a: int, hue_b: int) -> None:
-        super().__init__()
-        self.name, self.sub, self.hues = name, sub, (hue_a, hue_b)
-        self.setFixedHeight(96)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setSizePolicy(self.sizePolicy().horizontalPolicy(), self.sizePolicy().verticalPolicy())
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.name = project.name
+        self.meta = f"{_length(project.duration())} · {_ago(project.updated_at)}"
+        self.hue = sum(ord(c) for c in project.id + project.name) * 37 % 360
+        self.hovered = False
+        self.selected = False
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        clip = QPainterPath()
-        clip.addRoundedRect(r, 12, 12)
-        p.setClipPath(clip)
-        g = QLinearGradient(r.topLeft(), r.bottomRight())
-        g.setColorAt(0, QColor.fromHsl(self.hues[0] % 360, 140, 62))
-        g.setColorAt(1, QColor.fromHsl(self.hues[1] % 360, 150, 26))
-        p.fillRect(r, g)
-        shade = QLinearGradient(r.bottomLeft(), r.topLeft())
-        shade.setColorAt(0, QColor(0, 0, 0, 166))
-        shade.setColorAt(0.7, QColor(0, 0, 0, 0))
-        p.fillRect(r, shade)
-        p.setClipping(False)
-        p.setPen(QPen(QColor(theme.ACCENT_HOVER if self.underMouse() else theme.LINE), 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(theme.ACCENT if self.selected else theme.LINE_STRONG if self.hovered else theme.LINE), 1.5 if self.selected else 1))
+        p.setBrush(QColor(theme.RAISED if self.hovered else theme.SURFACE))
         p.drawRoundedRect(r, 12, 12)
-        title = QFont("Inter", 10)
-        title.setBold(True)
-        p.setFont(title)
-        p.setPen(QColor("white"))
-        p.drawText(QRectF(r.left() + 14, r.bottom() - 46, r.width() - 28, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.name)
-        p.setFont(QFont("Inter", 9))
-        p.setPen(QColor("#d6d6e6"))
-        p.drawText(QRectF(r.left() + 14, r.bottom() - 28, r.width() - 28, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   self.fontMetrics().elidedText(self.sub, Qt.TextElideMode.ElideRight, int(r.width() - 28)))
-
-    def enterEvent(self, e) -> None:
-        self.update()
-        super().enterEvent(e)
-
-    def leaveEvent(self, e) -> None:
-        self.update()
-        super().leaveEvent(e)
+        thumb = QRectF(r.left() + 12, r.center().y() - 36, 44, 72)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor.fromHsl(self.hue, 90, 52))
+        p.drawRoundedRect(thumb, 6, 6)
+        text_left = thumb.right() + 12
+        width = r.right() - 12 - text_left
+        p.setFont(_font(13, QFont.Weight.Bold))
+        p.setPen(QColor(theme.FG))
+        p.drawText(QRectF(text_left, r.center().y() - 20, width, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(self.name, Qt.TextElideMode.ElideRight, int(width)))
+        p.setFont(_font(11))
+        p.setPen(QColor(theme.MUTED))
+        p.drawText(QRectF(text_left, r.center().y() + 2, width, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(self.meta, Qt.TextElideMode.ElideRight, int(width)))
 
 
 class _CardList(QListWidget):
-    """Projects as cards in a grid, three to a row."""
+    """Projects as cards in a grid, `columns` to a row. A click opens one; right-click for rename and delete."""
 
-    def __init__(self) -> None:
+    def __init__(self, columns: int = 4, rows: int | None = None) -> None:
         super().__init__()
+        self.columns = columns
+        self.rows = rows
         self.setViewMode(QListWidget.ViewMode.IconMode)
         self.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.setMovement(QListWidget.Movement.Static)
         self.setSpacing(0)
+        self.setMouseTracking(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setStyleSheet(f"QListWidget {{ background: transparent; border: none; padding: 0; }} "
-                           f"QListWidget::item {{ background: transparent; border: 2px solid transparent; border-radius: 16px; padding: 3px; }} "
-                           f"QListWidget::item:selected {{ background: {theme.ACCENT_SOFT}; border: 2px solid {theme.ACCENT}; }} "
-                           f"QListWidget::item:hover:!selected {{ background: transparent; }}")
+        self.setStyleSheet("QListWidget { background: transparent; border: none; padding: 0; } "
+                           "QListWidget::item, QListWidget::item:selected, QListWidget::item:hover { background: transparent; border: none; padding: 0; }")
+        self.itemSelectionChanged.connect(self._restyle)
+        self._hover_row = -1
+        if rows:
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.setFixedHeight(rows * (CARD_H + 14))
 
     def card_width(self, total: int | None = None) -> int:
-        return max(240, ((total or self.width()) - 24) // 3)
+        return max(200, (total or self.viewport().width()) // self.columns)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         width = self.card_width(event.size().width())
-        self.setGridSize(QSize(width, CARD_H + 16))
+        self.setGridSize(QSize(width, CARD_H + 14))
         for i in range(self.count()):
-            self.item(i).setSizeHint(QSize(width - 14, CARD_H + 2))
+            self.item(i).setSizeHint(QSize(width - 14, CARD_H))
+
+    def mouseMoveEvent(self, e) -> None:
+        super().mouseMoveEvent(e)
+        item = self.itemAt(e.position().toPoint())
+        row = self.row(item) if item else -1
+        if row != self._hover_row:
+            self._hover_row = row
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if item else Qt.CursorShape.ArrowCursor)
+            self._restyle()
+
+    def leaveEvent(self, e) -> None:
+        self._hover_row = -1
+        self._restyle()
+        super().leaveEvent(e)
+
+    def _restyle(self) -> None:
+        for i in range(self.count()):
+            card = self.itemWidget(self.item(i))
+            if isinstance(card, _ProjectCard):
+                card.hovered = i == self._hover_row
+                card.selected = self.item(i).isSelected()
+                card.update()
+
+
+class _StartTile(QAbstractButton):
+    """A big way to begin: an icon, a name and one line about it."""
+
+    def __init__(self, icon: str, color: str, title: str, text: str, highlight: bool = False) -> None:
+        super().__init__()
+        self.icon, self.color, self.title, self.text, self.highlight = icon, color, title, text, highlight
+        self.setMinimumHeight(150)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        hover = self.underMouse()
+        if self.highlight:
+            border, fill, sub = ("#8a7414" if hover else "#6b5a10"), "#1c1806", "#c9c3a0"
+        else:
+            border, fill, sub = (theme.LINE_STRONG if hover else theme.LINE), (theme.RAISED if hover else theme.SURFACE), theme.MUTED
+        p.setPen(QPen(QColor(border), 1))
+        p.setBrush(QColor(fill))
+        p.drawRoundedRect(r, 16, 16)
+        icons.paint(p, self.icon, QRectF(r.left() + 22, r.top() + 22, 26, 26), self.color)
+        p.setFont(_font(17, QFont.Weight.ExtraBold))
+        p.setPen(QColor(theme.FG))
+        p.drawText(QRectF(r.left() + 22, r.top() + 58, r.width() - 44, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.title)
+        p.setFont(_font(13))
+        p.setPen(QColor(sub))
+        p.drawText(QRectF(r.left() + 22, r.top() + 88, r.width() - 44, r.height() - 100),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap, self.text)
+
+
+STYLES = [  # (name, what it does, the word on the card, card color, word color)
+    ("Phonk drift", "Shake + zoom on kicks", "PHONK", "#2a0f1f", "#ff2d55"),
+    ("Sports edit", "Flash cuts, speed ramps", "SIUUU", "#0f2a1a", "#ffffff"),
+    ("Movie trailer", "Letterbox, bass hits", "COMING", "#16161c", "#e8d7a8"),
+    ("VHS tape", "Grain, scanlines, RGB", "REC", "#1d1a2e", "#7fe3ff"),
+    ("Talking + captions", "AI captions, word pop", "SAY IT", "#241a06", "#fcd34d"),
+    ("Clean cinematic", "Teal & orange grade", "FILM", "#10232b", "#ffb27a"),
+]
+
+
+class _StyleCard(QAbstractButton):
+    """An edit style: a colored picture with a big word, the name and one line under it."""
+
+    def __init__(self, name: str, sub: str, word: str, bg: str, fg: str) -> None:
+        super().__init__()
+        self.name, self.sub, self.word, self.bg, self.fg = name, sub, word, bg, fg
+        self.setFixedHeight(170 + 54)
+        self.setMinimumWidth(120)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        shape = QPainterPath()
+        shape.addRoundedRect(r, 14, 14)
+        p.fillPath(shape, QColor(theme.SURFACE))
+        p.save()
+        p.setClipPath(shape)
+        p.fillRect(QRectF(r.left(), r.top(), r.width(), 170), QColor(self.bg))
+        p.restore()
+        p.setFont(_font(20, QFont.Weight.Black))
+        p.setPen(QColor(self.fg))
+        word = QFont(p.font())
+        word.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1)
+        p.setFont(word)
+        p.drawText(QRectF(r.left() + 12, r.top() + 120, r.width() - 24, 38), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom, self.word)
+        p.setFont(_font(13, QFont.Weight.Bold))
+        p.setPen(QColor(theme.FG))
+        p.drawText(QRectF(r.left() + 12, r.top() + 178, r.width() - 24, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(self.name, Qt.TextElideMode.ElideRight, int(r.width() - 24)))
+        p.setFont(_font(11))
+        p.setPen(QColor(theme.MUTED))
+        p.drawText(QRectF(r.left() + 12, r.top() + 197, r.width() - 24, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(self.sub, Qt.TextElideMode.ElideRight, int(r.width() - 24)))
+        p.setPen(QPen(QColor(theme.LINE_STRONG if self.underMouse() else theme.LINE), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, 14, 14)
+
+
+NAV_STYLE = f"""
+QPushButton#nav {{ background: transparent; border: none; border-radius: 9px; padding: 9px 12px; text-align: left;
+    color: {theme.MUTED}; font-size: 13px; font-weight: 500; }}
+QPushButton#nav:hover {{ color: {theme.FG}; background: {theme.RAISED}; }}
+QPushButton#nav:checked {{ background: {theme.ACCENT_SOFT}; color: {theme.FG}; font-weight: 600; }}
+QPushButton#link {{ background: transparent; border: none; padding: 0; color: {theme.ACCENT_HOVER}; font-size: 13px; }}
+QPushButton#link:hover {{ color: #b3abff; }}
+QFrame#sidebar {{ background: {theme.SURFACE}; border-right: 1px solid {theme.LINE}; }}
+QWidget#homeBg {{ background: {theme.BG}; }}
+"""
 
 
 class ProjectsWindow(QWidget):
     open_project = Signal(object)  # Project
+    pending_start = ""             # what the editor opens with: "", "beats" (auto edit) or "youtube"
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("CCEditz")
-        self.resize(1120, 700)
+        self.resize(1440, 900)
+        self.setObjectName("homeBg")
+        self.setStyleSheet(NAV_STYLE)
 
+        # --- the sidebar
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(232)
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(14, 20, 14, 20)
+        side.setSpacing(4)
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(6, 0, 6, 22)
+        brand_row.setSpacing(10)
+        brand_row.addWidget(LogoTile(32))
         brand = QLabel("CCEditz")
         brand.setStyleSheet("font-weight: 800; font-size: 17px;")
-        ffmpeg_chip = QLabel("ffmpeg detected ✓" if ffmpeg.ffmpeg_available() else "ffmpeg not found")
-        ffmpeg_chip.setObjectName("chipLabel")
-        ffmpeg_chip.setFixedHeight(26)
-        ffmpeg_chip.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 12px; color: {theme.MUTED};")
-        top = QFrame()
-        top.setObjectName("header")
-        top.setFixedHeight(60)
-        top_row = QHBoxLayout(top)
-        top_row.setContentsMargins(40, 0, 40, 0)
-        top_row.setSpacing(12)
-        top_row.addWidget(LogoTile(30))
-        top_row.addWidget(brand)
-        top_row.addStretch(1)
-        top_row.addWidget(ffmpeg_chip)
+        brand_row.addWidget(brand)
+        brand_row.addStretch(1)
+        side.addLayout(brand_row)
+        self.pages = QStackedWidget()
+        nav_group = QButtonGroup(self)
+        self.nav: list[QPushButton] = []
+        for i, label in enumerate(("Home", "All projects")):
+            b = QPushButton(label)
+            b.setObjectName("nav")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(lambda _=False, n=i: self._page(n))
+            nav_group.addButton(b)
+            side.addWidget(b)
+            self.nav.append(b)
+        self.nav[0].setChecked(True)
+        side.addStretch(1)
+        ok = ffmpeg.ffmpeg_available()
+        status = QLabel(f'<span style="color:{theme.OK if ok else theme.DANGER}">●</span>&nbsp; '
+                        f'{"ffmpeg ready" if ok else "ffmpeg not found"}')
+        status.setObjectName("muted")
+        status.setStyleSheet("font-size: 11px; padding: 0 6px;")
+        status.setToolTip("All pictures and sound come from ffmpeg on this computer")
+        side.addWidget(status)
+        saved = QLabel("Projects save automatically. Your media stays where it is.")
+        saved.setObjectName("muted")
+        saved.setWordWrap(True)
+        saved.setStyleSheet("font-size: 11px; padding: 4px 6px 0 6px;")
+        side.addWidget(saved)
 
-        kicker = QLabel("VIDEO EDITOR")
-        kicker.setObjectName("kicker")
-        title = QLabel("Projects")
-        title.setObjectName("title")
-        subtitle = QLabel("Built for viral movie and soccer edits. Cut to the beat, add the look, export.")
+        # --- home
+        title = QLabel("What are you editing today?")
+        title.setStyleSheet("font-size: 34px; font-weight: 800; letter-spacing: -0.5px;")
+        subtitle = QLabel("Start from a style, or let CCEditz build the first cut for you.")
         subtitle.setObjectName("muted")
-        subtitle.setStyleSheet("font-size: 14px;")
+        subtitle.setStyleSheet("font-size: 15px;")
+        head = QVBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(title)
+        head.addWidget(subtitle)
+
+        starts = QGridLayout()
+        starts.setSpacing(16)
+        tiles = (
+            (_StartTile("music", theme.BEAT, "Auto edit on the beat",
+                        "Drop clips and a song. We find the beats and hits and cut on every one.", True), self._auto_edit),
+            (_StartTile("plus", theme.ACCENT_HOVER, "Blank project", "9:16, 16:9 or 1:1. You build everything yourself."),
+             self.new_project),
+            (_StartTile("search", "#ff8a96", "Start from a YouTube clip", "Search or paste a link, it lands in your media, ready to cut."),
+             self._youtube),
+        )
+        for i, (tile, handler) in enumerate(tiles):
+            tile.clicked.connect(handler)
+            starts.addWidget(tile, 0, i)
+            starts.setColumnStretch(i, 1)
+
+        styles_head = QHBoxLayout()
+        styles_title = QLabel("Edit styles")
+        styles_title.setStyleSheet("font-size: 18px; font-weight: 700;")
+        styles_head.addWidget(styles_title)
+        styles_head.addStretch(1)
+        styles = QGridLayout()
+        styles.setSpacing(14)
+        for i, (name, sub, word, bg, fg) in enumerate(STYLES):
+            card = _StyleCard(name, sub, word, bg, fg)
+            card.setToolTip(f"Start a new project called “{name}”")
+            card.clicked.connect(lambda _=False, n=name: self._start(n))
+            styles.addWidget(card, 0, i)
+            styles.setColumnStretch(i, 1)
+
+        recent_head = QHBoxLayout()
+        recent_title = QLabel("Recent projects")
+        recent_title.setStyleSheet("font-size: 18px; font-weight: 700;")
+        all_link = QPushButton("All projects")
+        all_link.setObjectName("link")
+        all_link.setCursor(Qt.CursorShape.PointingHandCursor)
+        all_link.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        all_link.clicked.connect(lambda: self._page(1))
+        recent_head.addWidget(recent_title)
+        recent_head.addStretch(1)
+        recent_head.addWidget(all_link)
+        self.recent = _CardList(columns=4, rows=1)
+        self.recent_empty = QLabel("Your projects show up here.")
+        self.recent_empty.setObjectName("muted")
+
+        home = QWidget()
+        home.setObjectName("homeBg")
+        home_col = QVBoxLayout(home)
+        home_col.setContentsMargins(48, 40, 48, 40)
+        home_col.setSpacing(32)
+        home_col.addLayout(head)
+        home_col.addLayout(starts)
+        styles_box = QVBoxLayout()
+        styles_box.setSpacing(14)
+        styles_box.addLayout(styles_head)
+        styles_box.addLayout(styles)
+        home_col.addLayout(styles_box)
+        recent_box = QVBoxLayout()
+        recent_box.setSpacing(14)
+        recent_box.addLayout(recent_head)
+        recent_box.addWidget(self.recent)
+        recent_box.addWidget(self.recent_empty)
+        home_col.addLayout(recent_box)
+        home_col.addStretch(1)
+        home_scroll = QScrollArea()
+        home_scroll.setWidgetResizable(True)
+        home_scroll.setWidget(home)
+        home_scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        # --- all projects
+        all_title = QLabel("All projects")
+        all_title.setStyleSheet("font-size: 34px; font-weight: 800; letter-spacing: -0.5px;")
+        all_sub = QLabel("Click one to open it. Right-click to rename or delete.")
+        all_sub.setObjectName("muted")
+        all_sub.setStyleSheet("font-size: 15px;")
         new = QPushButton("+ New project")
         new.setObjectName("primary")
         new.setFixedHeight(40)
-        new.setStyleSheet("padding: 0 20px; font-size: 14px;")
+        new.setCursor(Qt.CursorShape.PointingHandCursor)
+        new.setStyleSheet("QPushButton#primary { padding: 0 20px; font-size: 14px; }")
         new.clicked.connect(self.new_project)
-
-        head = QHBoxLayout()
-        column = QVBoxLayout()
-        column.setSpacing(0)
-        column.addWidget(kicker)
-        column.addSpacing(4)
-        column.addWidget(title)
-        column.addSpacing(4)
-        column.addWidget(subtitle)
-        head.addLayout(column, 1)
-        head.addWidget(new, 0, Qt.AlignmentFlag.AlignBottom)
-
-        starts = QHBoxLayout()
-        starts.setSpacing(14)
-        for name, sub, a, b in STARTS:
-            card = _StartCard(name, sub, a, b)
-            card.setToolTip(f"Start a new project called “{name}”")
-            card.clicked.connect(lambda _=False, n=name: self._start(n))
-            starts.addWidget(card, 1)
-
-        section = QLabel("YOUR PROJECTS")
-        section.setObjectName("heading")
-        section.setStyleSheet("font-size: 12px; letter-spacing: 1.4px;")
-
-        self.list = _CardList()
-        self.list.itemDoubleClicked.connect(lambda _: self.open_selected())
+        all_head = QHBoxLayout()
+        all_text = QVBoxLayout()
+        all_text.setSpacing(8)
+        all_text.addWidget(all_title)
+        all_text.addWidget(all_sub)
+        all_head.addLayout(all_text, 1)
+        all_head.addWidget(new, 0, Qt.AlignmentFlag.AlignBottom)
+        self.list = _CardList(columns=4)
         self.empty = QLabel("No projects yet. Create one to get started.")
         self.empty.setObjectName("muted")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        all_page = QWidget()
+        all_page.setObjectName("homeBg")
+        all_col = QVBoxLayout(all_page)
+        all_col.setContentsMargins(48, 40, 48, 24)
+        all_col.setSpacing(28)
+        all_col.addLayout(all_head)
+        all_col.addWidget(self.list, 1)
+        all_col.addWidget(self.empty, 1)
 
-        self.open_button = QPushButton("Open")
-        self.rename_button = QPushButton("Rename")
-        self.delete_button = QPushButton("Delete")
-        self.delete_button.setObjectName("danger")
-        self.open_button.clicked.connect(self.open_selected)
-        self.rename_button.clicked.connect(self.rename)
-        self.delete_button.clicked.connect(self.delete)
-        buttons = QHBoxLayout()
-        buttons.setSpacing(8)
-        buttons.addWidget(section, 1)
-        for b in (self.open_button, self.rename_button, self.delete_button):
-            b.setFixedHeight(32)
-            buttons.addWidget(b)
-        self.list.itemSelectionChanged.connect(self._selection)
+        for cards in (self.recent, self.list):
+            cards.itemClicked.connect(lambda item, c=cards: self._open_item(item))
+            cards.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            cards.customContextMenuRequested.connect(lambda pos, c=cards: self._menu(c, pos))
 
-        footer = QFrame()
-        footer.setStyleSheet(f"QFrame {{ background: transparent; border-top: 1px solid {theme.LINE}; }}")
-        footer.setFixedHeight(44)
-        footer_row = QHBoxLayout(footer)
-        footer_row.setContentsMargins(40, 0, 40, 0)
-        note = QLabel("Projects save automatically. Your media stays where it is; nothing is copied.")
-        note.setObjectName("muted")
-        note.setStyleSheet("font-size: 12px; border: none;")
-        footer_row.addWidget(note)
-
-        body = QVBoxLayout()
-        body.setContentsMargins(40, 32, 40, 12)
-        body.setSpacing(28)
-        body.addLayout(head)
-        body.addLayout(starts)
-        body.addLayout(buttons)
-        body.addWidget(self.list, 1)
-        body.addWidget(self.empty, 1)
-
-        layout = QVBoxLayout(self)
+        self.pages.addWidget(home_scroll)
+        self.pages.addWidget(all_page)
+        layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(top)
-        layout.addLayout(body, 1)
-        layout.addWidget(footer)
+        layout.addWidget(sidebar)
+        layout.addWidget(self.pages, 1)
         self.refresh()
 
+    # --- the lists -------------------------------------------------------------------------------------------
+
     def refresh(self) -> None:
-        self.list.clear()
-        for project in storage.list_projects():
-            item = QListWidgetItem(project.name)
-            item.setData(Qt.ItemDataRole.UserRole, project.id)
-            item.setSizeHint(QSize(self.list.card_width() - 14, CARD_H + 2))
-            self.list.addItem(item)
-            self.list.setItemWidget(item, _card(project))
+        projects = storage.list_projects()
+        for cards, chosen in ((self.list, projects), (self.recent, projects[:4])):
+            cards.clear()
+            for project in chosen:
+                item = QListWidgetItem(project.name)
+                item.setData(Qt.ItemDataRole.UserRole, project.id)
+                item.setSizeHint(QSize(cards.card_width() - 14, CARD_H))
+                cards.addItem(item)
+                cards.setItemWidget(item, _ProjectCard(project))
         self.list.setVisible(self.list.count() > 0)
         self.empty.setVisible(self.list.count() == 0)
-        self._selection()
+        self.recent.setVisible(self.recent.count() > 0)
+        self.recent_empty.setVisible(self.recent.count() == 0)
 
-    def _selection(self) -> None:
-        has = bool(self.list.selectedItems())
-        for b in (self.open_button, self.rename_button, self.delete_button):
-            b.setEnabled(has)
+    def _page(self, index: int) -> None:
+        self.pages.setCurrentIndex(index)
+        self.nav[index].setChecked(True)
+
+    def _menu(self, cards: _CardList, pos: QPoint) -> None:
+        item = cards.itemAt(pos)
+        if item is None:
+            return
+        cards.setCurrentItem(item)
+        menu = QMenu(self)
+        menu.addAction("Open").triggered.connect(lambda: self._open_item(item))
+        menu.addAction("Rename…").triggered.connect(self.rename)
+        menu.addSeparator()
+        menu.addAction("Delete…").triggered.connect(self.delete)
+        menu.exec(cards.viewport().mapToGlobal(pos))
 
     def _selected_id(self) -> str | None:
-        items = self.list.selectedItems()
-        return items[0].data(Qt.ItemDataRole.UserRole) if items else None
+        for cards in (self.list, self.recent):
+            items = cards.selectedItems()
+            if items:
+                return items[0].data(Qt.ItemDataRole.UserRole)
+        return None
 
-    def _start(self, name: str) -> None:
+    # --- starting and opening ----------------------------------------------------------------------------------
+
+    def _open_item(self, item: QListWidgetItem) -> None:
+        self.pending_start = ""
+        self.open_project.emit(storage.load_project(item.data(Qt.ItemDataRole.UserRole)))
+
+    def _start(self, name: str, start: str = "") -> None:
+        self.pending_start = start
         self.open_project.emit(storage.create_project(name))
+
+    def _auto_edit(self) -> None:
+        self._start("Beat edit", "beats")
+
+    def _youtube(self) -> None:
+        self._start("YouTube edit", "youtube")
 
     def new_project(self) -> None:
         name, ok = QInputDialog.getText(self, "New project", "Project name:")
         if ok and name.strip():
-            self.open_project.emit(storage.create_project(name.strip()))
+            self._start(name.strip())
 
     def open_selected(self) -> None:
         project_id = self._selected_id()
         if project_id:
+            self.pending_start = ""
             self.open_project.emit(storage.load_project(project_id))
 
     def rename(self) -> None:

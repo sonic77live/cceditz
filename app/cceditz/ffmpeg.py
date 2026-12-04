@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from .model import Asset, new_id
+from .paths import FFMPEG_HINT
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
 # Do not open a console window for every ffmpeg process.
@@ -36,11 +37,16 @@ def find_tool(name: str) -> str:
     if getattr(sys, "frozen", False):
         beside = Path(sys.executable).resolve().parent
         candidates += [str(beside / "ffmpeg" / name), str(beside / name)]
-    for candidate in [*candidates, name]:
+        bundle = getattr(sys, "_MEIPASS", None)  # the macOS app keeps it inside the bundle
+        if bundle:
+            candidates.append(str(Path(bundle) / "ffmpeg" / name))
+    # apps started from the macOS Finder do not see the shell's PATH, so look where Homebrew puts it as well
+    extra = [f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"] if sys.platform == "darwin" else []
+    for candidate in [*candidates, name, *extra]:
         found = shutil.which(candidate)
         if found:
             return found
-    raise FFmpegMissing(f"{name} was not found. Install ffmpeg (for example: winget install Gyan.FFmpeg) and restart.")
+    raise FFmpegMissing(f"{name} was not found. Install ffmpeg (for example: {FFMPEG_HINT}) and restart.")
 
 
 def ffmpeg_available() -> bool:

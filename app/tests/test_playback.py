@@ -96,6 +96,7 @@ class PlaybackTests(unittest.TestCase):
         player.seek(0.4)
         player.image()  # drawing asks for the first picture, which stays on screen until the decoder is ready
         self.assertTrue(self.wait_for(lambda: player.engine.ready_count > 0))
+        player.image()  # (the window draws again when the picture has arrived)
         player.play()
         black = frames = 0
         seen_times = []

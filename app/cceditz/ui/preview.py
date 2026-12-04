@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from math import gcd
+
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QToolButton, QVBoxLayout, QWidget
 
+import numpy as np
+
+from .. import edit_ops as ops
 from ..frames import timecode
 from ..player import QUALITIES
 from ..session import Session
-from . import gizmo, theme
+from . import gizmo, icons, theme
 
 
 class PreviewWidget(QWidget):
@@ -21,6 +26,8 @@ class PreviewWidget(QWidget):
         self.safe_area = False   # draw the title-safe frame
         self.handles = True      # the move / scale / rotate handles of the selected layer
         self.grid = False        # thirds, center lines and a fine grid
+        self.motion_path = True  # the path of animated positions (Pro)
+        self.beat_pill = True    # tempo and beat number in the top right corner
         self._drag: gizmo.GizmoDrag | None = None
         self.setMouseTracking(True)
         session.player.picture_changed.connect(self.update)
@@ -228,7 +235,7 @@ class PreviewWidget(QWidget):
             p.drawRect(safe)
         if self.grid:
             self._paint_grid(p, box)
-        if self.handles and not self.session.player.playing:
+        if self.handles and self.motion_path and not self.session.player.playing:
             self._paint_motion_path(p)
         if isinstance(self._drag, gizmo.GizmoDrag):
             self._paint_guides(p, box)
@@ -239,6 +246,44 @@ class PreviewWidget(QWidget):
             geo = self.geometry()
             if geo is not None and not self.session.player.playing:
                 self._paint_handles(p, geo)
+        if self.beat_pill:
+            self._paint_beat_pill(p)
+
+    def _paint_beat_pill(self, p: QPainter) -> None:
+        """"142 BPM · beat 17" in the top right corner, while there is analyzed music."""
+        project = self.session.project
+        bpm = next((a.bpm for a in project.assets if a.kind == "audio" and a.bpm), 0.0)
+        if not bpm:
+            return
+        beats = ops.project_beats(project)
+        text = f"{bpm:g} BPM"
+        if len(beats):
+            text += f" · beat {int(np.searchsorted(beats, self.session.player.time + 1e-6, side='right'))}"
+        font = QFont(theme.UI_FONT)
+        font.setPixelSize(11)
+        font.setWeight(QFont.Weight.DemiBold)
+        p.setFont(font)
+        w = p.fontMetrics().horizontalAdvance(text) + 20
+        r = QRectF(self.width() - 16 - w, 14, w, 22)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(252, 211, 77, 36))
+        p.drawRoundedRect(r, 11, 11)
+        p.setPen(QColor(theme.BEAT))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+
+
+PLATFORMS = {"9:16": "TikTok", "16:9": "YouTube", "1:1": "Square", "4:5": "Instagram", "21:9": "Cinema"}
+
+
+def format_label(width: int, height: int) -> str:
+    """'9:16 TikTok', '16:9 YouTube', or the size when the shape has no common name."""
+    g = gcd(width, height) or 1
+    w, h = width // g, height // g
+    if w > 32 or h > 32:
+        return f"{width}×{height}"
+    aspect = f"{w}:{h}"
+    return f"{aspect} {PLATFORMS[aspect]}" if aspect in PLATFORMS else aspect
 
 
 class PreviewPanel(QWidget):
@@ -248,116 +293,106 @@ class PreviewPanel(QWidget):
         self.preview = PreviewWidget(session)
         player = session.player
 
-        def tool(text: str, tip: str, handler) -> QToolButton:
+        def tool(name: str, tip: str, handler) -> QToolButton:
             b = QToolButton()
-            b.setText(text)
+            b.setIcon(icons.icon(name, theme.MUTED, 16))
+            b.setIconSize(QSize(16, 16))
             b.setToolTip(tip)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setObjectName("iconButton")
-            b.setFixedSize(30, 30)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setObjectName("transport")
+            b.setFixedSize(32, 32)
+            b.setAutoRepeat(True)  # hold to step through frames
             b.clicked.connect(handler)
             return b
 
-        self.to_start = tool("|◀", "Go to the start", lambda: player.seek(0.0))
-        self.back = tool("|◀", "One frame back  (←)", lambda: player.seek(max(0.0, player.time - 1 / session.project.fps)))
-        self.play = QPushButton("▶")
+        self.to_start = tool("prev", "Go to the start", lambda: player.seek(0.0))
+        self.back = tool("prev", "One frame back  (←)", lambda: player.seek(max(0.0, player.time - 1 / session.project.fps)))
+        self.play = QPushButton()
         self.play.setObjectName("round")
-        self.play.setFixedSize(42, 42)
-        self.play.setStyleSheet("font-size: 16px;")
+        self.play.setFixedSize(40, 40)
+        self.play.setIconSize(QSize(16, 16))
+        self.play.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.play.setToolTip("Play / pause  (Space)")
         self.play.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.play.clicked.connect(player.toggle)
-        self.forward = tool("▶|", "One frame forward  (→)", lambda: player.seek(player.time + 1 / session.project.fps))
-        self.to_end = tool("▶|", "Go to the end", lambda: player.seek(max(0.0, session.project.duration() - 1 / session.project.fps)))
+        self._play_icon, self._pause_icon = icons.icon("play", "white", 16), icons.icon("pause", "white", 16)
+        self.play.setIcon(self._play_icon)
+        self.forward = tool("next", "One frame forward  (→)", lambda: player.seek(player.time + 1 / session.project.fps))
+        self.to_end = tool("next", "Go to the end", lambda: player.seek(max(0.0, session.project.duration() - 1 / session.project.fps)))
         for b in (self.to_start, self.to_end):  # still available as methods, not shown (the design has frame steps only)
             b.hide()
 
         self.time_label = QLabel()
-        self.time_label.setObjectName("timecode")
-        self.time_label.setFixedWidth(250)
-        self.info_label = QLabel()
-        self.info_label.setObjectName("muted")
-        self.info_label.setStyleSheet("font-size: 12px;")
+        self.time_label.setObjectName("transportTime")
+        self.total_label = QLabel()
+        self.total_label.setObjectName("transportTime")
+        self.total_label.setStyleSheet(f"color: {theme.MUTED};")
+
+        def chip(text: str, tip: str = "", checkable: bool = False) -> QPushButton:
+            b = QPushButton(text)
+            b.setObjectName("toolToggle" if checkable else "toolChip")
+            b.setToolTip(tip)
+            b.setCheckable(checkable)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            return b
 
         top = QFrame()
-        top.setObjectName("previewBar")
-        top.setFixedHeight(44)
+        top.setObjectName("previewTop")
+        top.setFixedHeight(40)
         top_row = QHBoxLayout(top)
-        top_row.setContentsMargins(16, 0, 16, 0)
-        self.fit_button = QPushButton("Fit  ▾")
-        self.fit_button.setObjectName("chip")
-        self.fit_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        top_row.setContentsMargins(14, 0, 14, 0)
+        top_row.setSpacing(8)
+
+        self.fit_button = chip("", "Format, preview zoom and the title-safe frame")
         fit_menu = QMenu(self.fit_button)
+        fit_menu.addSection("Preview zoom")
         for label, zoom in (("Fit", 1.0), ("75 %", 0.75), ("50 %", 0.5)):
             fit_menu.addAction(label).triggered.connect(lambda _=False, l=label, z=zoom: self._set_zoom(l, z))
+        fit_menu.addSeparator()
+        self.safe_button = fit_menu.addAction("Show safe area")
+        self.safe_button.setCheckable(True)
+        self.safe_button.toggled.connect(self._set_safe)
+        fit_menu.addSeparator()
+        fit_menu.addAction("Size, frame rate and background…").triggered.connect(self._composition)
         self.fit_button.setMenu(fit_menu)
-        self.quality_button = QPushButton("Auto  \u25be")
-        self.quality_button.setObjectName("chip")
-        self.quality_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.quality_button.setToolTip("Preview resolution: lower it to keep heavy edits playing smoothly. The export is always full quality.")
+        self.quality_button = chip("Quality: Auto  ▾", "Preview resolution: lower it to keep heavy edits playing smoothly. "
+                                                       "Heavy effects draw smaller while playing; the export is always full quality.")
         quality_menu = QMenu(self.quality_button)
         for label in QUALITIES:
             quality_menu.addAction(label).triggered.connect(lambda _=False, l=label: self._set_quality(l))
         self.quality_button.setMenu(quality_menu)
-        self.safe_button = QPushButton("Safe area")
-        self.safe_button.setObjectName("chip")
-        self.safe_button.setCheckable(True)
-        self.safe_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.safe_button.toggled.connect(self._set_safe)
-        self.handles_button = QPushButton("Handles")
-        self.handles_button.setObjectName("chip")
-        self.handles_button.setCheckable(True)
-        self.handles_button.setChecked(True)
-        self.handles_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.handles_button.setToolTip("Move, scale and rotate the selected layer right in the picture. The yellow cross-hair "
-                                       "is the anchor point (Alt + drag it to move the pivot without moving the picture). "
-                                       "Shift: keep to one axis / rotate in 15° steps.")
-        self.handles_button.toggled.connect(self._set_handles)
-        self.grid_button = QPushButton("Grid")
-        self.grid_button.setObjectName("chip")
-        self.grid_button.setCheckable(True)
-        self.grid_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.grid_button.setToolTip("Rule of thirds, center lines and a fine grid. Layers snap to the center and the edges while you "
-                                    "drag them (hold Ctrl to move freely).")
+        self.grid_button = chip("Grid", "Rule of thirds, center lines and a fine grid. Layers snap to the center and the edges while "
+                                        "you drag them (hold Ctrl to move freely).", True)
         self.grid_button.toggled.connect(self._set_grid)
-        top_row.setSpacing(10)
+        self.path_button = chip("Motion path", "The path of the selected layer's animated position, with its keyframes", True)
+        self.path_button.setChecked(True)
+        self.path_button.toggled.connect(self._set_path)
+        self.handles_button = chip("Handles", "Move, scale and rotate the selected layer right in the picture. The yellow cross-hair "
+                                              "is the anchor point (Alt + drag it to move the pivot without moving the picture). "
+                                              "Shift: keep to one axis / rotate in 15° steps.", True)
+        self.handles_button.setChecked(True)
+        self.handles_button.toggled.connect(self._set_handles)
         top_row.addWidget(self.fit_button)
         top_row.addWidget(self.quality_button)
-        top_row.addWidget(self.safe_button)
-        top_row.addWidget(self.handles_button)
-        top_row.addWidget(self.grid_button)
         top_row.addStretch(1)
-        top_row.addWidget(self.info_label)
-
-        self.bpm_label = QLabel()
-        self.bpm_label.setObjectName("chipLabel")
-        self.bpm_label.setFixedHeight(26)
-        self.bpm_label.setStyleSheet(f"color: {theme.BEAT}; border-color: rgba(252,211,77,.35); font-family: '{theme.MONO_FONT}', Consolas;")
-        self.snap_label = QLabel()
-        self.snap_label.setObjectName("chipLabel")
-        self.snap_label.setFixedHeight(26)
-        self.snap_label.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas;")
-        right = QWidget()
-        right.setFixedWidth(250)
-        right_row = QHBoxLayout(right)
-        right_row.setContentsMargins(0, 0, 0, 0)
-        right_row.setSpacing(8)
-        right_row.addStretch(1)
-        right_row.addWidget(self.bpm_label)
-        right_row.addWidget(self.snap_label)
+        top_row.addWidget(self.grid_button)
+        top_row.addWidget(self.path_button)
+        top_row.addWidget(self.handles_button)
 
         bar = QFrame()
-        bar.setObjectName("transport")
-        bar.setFixedHeight(64)
+        bar.setObjectName("transportBar")
+        bar.setFixedHeight(46)
         row = QHBoxLayout(bar)
-        row.setContentsMargins(20, 0, 20, 0)
-        row.setSpacing(10)
-        row.addWidget(self.time_label)
+        row.setContentsMargins(14, 0, 14, 0)
+        row.setSpacing(12)
         row.addStretch(1)
+        row.addWidget(self.time_label)
         for b in (self.to_start, self.back, self.play, self.forward, self.to_end):
             row.addWidget(b)
+        row.addWidget(self.total_label)
         row.addStretch(1)
-        row.addWidget(right)
-        self.back.setText("◀|")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -367,21 +402,37 @@ class PreviewPanel(QWidget):
         layout.addWidget(bar)
 
         player.time_changed.connect(self._update_labels)
-        player.playing_changed.connect(lambda playing: self.play.setText("❚❚" if playing else "▶"))
+        player.playing_changed.connect(lambda playing: self.play.setIcon(self._pause_icon if playing else self._play_icon))
         session.changed.connect(self._update_labels)
         self._update_labels()
 
-    def _set_zoom(self, label: str, zoom: float) -> None:
-        self.fit_button.setText(f"{label}  ▾")
+    def set_pro(self, on: bool) -> None:
+        """Pro mode shows the grid and the motion path buttons."""
+        self.grid_button.setVisible(on)
+        self.path_button.setVisible(on)
+        if not on:
+            self.grid_button.setChecked(False)
+        self.preview.motion_path = on and self.path_button.isChecked()
+        self.preview.update()
+
+    def _composition(self) -> None:
+        from .dialogs import CompositionDialog
+        CompositionDialog(self.session, self.window()).exec()
+
+    def _set_zoom(self, _label: str, zoom: float) -> None:
         self.preview.zoom = zoom
         self.preview.update()
 
     def _set_quality(self, label: str) -> None:
-        self.quality_button.setText(f"{label}  \u25be")
+        self.quality_button.setText(f"Quality: {label}  ▾")
         self.session.player.set_quality(label)
 
     def _set_grid(self, on: bool) -> None:
         self.preview.grid = on
+        self.preview.update()
+
+    def _set_path(self, on: bool) -> None:
+        self.preview.motion_path = on
         self.preview.update()
 
     def _set_handles(self, on: bool) -> None:
@@ -396,10 +447,7 @@ class PreviewPanel(QWidget):
         project, player = self.session.project, self.session.player
         now, total = (f"{t.split(':')[0].zfill(2)}:{t.split(':')[1]}:{t.split(':')[2]}"
                       for t in (timecode(player.time, project.fps), timecode(project.duration(), project.fps)))
-        self.time_label.setText(f'{now} <span style="color:{theme.MUTED}; font-size:12px">/ {total}</span>')
-        self.info_label.setText("Heavy effects draw smaller while playing · export is always full quality")
+        self.time_label.setText(now)
+        self.total_label.setText(total)
         self.play.setEnabled(project.duration() > 0)
-        bpm = next((a.bpm for a in project.assets if a.kind == "audio" and a.bpm), 0.0)
-        self.bpm_label.setText(f"{bpm:g} BPM" if bpm else "")
-        self.bpm_label.setVisible(bool(bpm))
-        self.snap_label.setText("Snap: beats" if project.snap_beats else "Snap: off")
+        self.fit_button.setText(f"{format_label(project.width, project.height)}  ▾")

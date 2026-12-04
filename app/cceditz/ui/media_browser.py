@@ -3,13 +3,14 @@ and drag them onto the timeline."""
 
 from __future__ import annotations
 
+import math
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PySide6.QtCore import QMimeData, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
-                               QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+                               QMessageBox, QPushButton, QStyle, QStyledItemDelegate, QVBoxLayout)
 
 from .. import ffmpeg
 from ..model import Asset
@@ -18,7 +19,9 @@ from ..session import Session
 from . import theme
 from .timeline import ASSET_MIME
 
-THUMB = QSize(148, 84)
+THUMB = QSize(108, 62)
+NAME_H = 20      # the file name under a thumbnail
+CELL = QSize(116, 62 + NAME_H + 8)
 MEDIA_FILTER = "Media files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mp3 *.wav *.m4a *.aac *.flac *.ogg *.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;All files (*.*)"
 
 LIST_STYLE = f"""
@@ -27,6 +30,37 @@ QListWidget::item {{ border: 2px solid transparent; border-radius: 10px; padding
 QListWidget::item:selected {{ background: transparent; border: 2px solid {theme.ACCENT_HOVER}; color: {theme.FG}; }}
 QListWidget::item:hover:!selected {{ background: transparent; }}
 """
+
+
+class _ThumbDelegate(QStyledItemDelegate):
+    """A thumbnail with the file name under it, left aligned; the selection is an accent ring around the picture."""
+
+    def sizeHint(self, _option, _index) -> QSize:
+        return QSize(THUMB.width(), THUMB.height() + NAME_H)
+
+    def paint(self, p: QPainter, option, index) -> None:
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(option.rect)
+        thumb = QRectF(r.left(), r.top(), THUMB.width(), THUMB.height())
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        if icon is not None:
+            p.drawPixmap(thumb.toRect(), icon.pixmap(THUMB))
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if selected or hovered:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(theme.ACCENT_HOVER if selected else theme.LINE_STRONG), 2 if selected else 1))
+            p.drawRoundedRect(thumb.adjusted(1, 1, -1, -1) if selected else thumb.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        font = QFont(option.font)
+        font.setPixelSize(11)
+        p.setFont(font)
+        fg = index.data(Qt.ItemDataRole.ForegroundRole)
+        p.setPen(fg.color() if fg is not None else QColor(theme.FG if selected else theme.SOFT))
+        text = p.fontMetrics().elidedText(index.data(Qt.ItemDataRole.DisplayRole) or "", Qt.TextElideMode.ElideRight, THUMB.width())
+        p.drawText(QRectF(r.left(), thumb.bottom() + 4, THUMB.width(), NAME_H - 4),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        p.restore()
 
 
 class _MediaList(QListWidget):
@@ -38,17 +72,20 @@ class _MediaList(QListWidget):
         super().__init__()
         self.setViewMode(QListWidget.ViewMode.IconMode)
         self.setIconSize(THUMB)
-        self.setGridSize(QSize(158, 122))
+        self.setGridSize(CELL)
+        self.setItemDelegate(_ThumbDelegate(self))
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.setMovement(QListWidget.Movement.Static)
         self.setWordWrap(False)
-        self.setSpacing(2)
+        self.setSpacing(0)
         self.setStyleSheet(LIST_STYLE)
         self.setMouseTracking(True)
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.viewport().setAcceptDrops(True)  # setMovement(Static) switched it off, and the two calls above leave it off
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
 
     def mimeTypes(self) -> list[str]:
@@ -67,7 +104,7 @@ class _MediaList(QListWidget):
             self.left.emit()
             return
         rect = self.visualItemRect(item)
-        icon_left = rect.center().x() - THUMB.width() / 2
+        icon_left = rect.left()
         self.hovered.emit(item, min(1.0, max(0.0, (e.position().x() - icon_left) / THUMB.width())))
 
     def leaveEvent(self, e) -> None:
@@ -88,7 +125,8 @@ class _MediaList(QListWidget):
             e.acceptProposedAction()
 
 
-class MediaBrowser(QWidget):
+class MediaBrowser(QFrame):
+    montage_requested = Signal()
     _thumbnail = Signal(str, object)         # asset id, QImage
     _scrubbed = Signal(str, float, object)   # asset id, fraction, QImage
 
@@ -100,57 +138,73 @@ class MediaBrowser(QWidget):
         self._pool = ThreadPoolExecutor(max_workers=2)
         self._filter = "all"
 
-        heading = QLabel("LIBRARY")
-        heading.setObjectName("heading")
-        add = QPushButton("+ Import…")
+        self.setObjectName("panel")
+        self.setAcceptDrops(True)  # files can be dropped anywhere on the panel, the dashed box included
+        self.heading = QLabel("Media")
+        self.heading.setObjectName("panelTitle")
+        add = QPushButton("+ Import")
+        add.setStyleSheet("font-weight: 600;")
+        add.setCursor(Qt.CursorShape.PointingHandCursor)
         add.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         add.clicked.connect(self.import_dialog)
         top = QHBoxLayout()
-        top.addWidget(heading, 1)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addWidget(self.heading, 1)
         top.addWidget(add)
-
-        chips = QHBoxLayout()
-        chips.setSpacing(6)
-        group = QButtonGroup(self)
-        for label, kind in (("All", "all"), ("Video", "video"), ("Audio", "audio"), ("Image", "image")):
-            chip = QPushButton(label)
-            chip.setObjectName("chip")
-            chip.setCheckable(True)
-            chip.setChecked(kind == "all")
-            chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            chip.clicked.connect(lambda _checked=False, k=kind: self._set_filter(k))
-            group.addButton(chip)
-            chips.addWidget(chip)
-        chips.addStretch(1)
 
         self.list = _MediaList()
         self.list.files_dropped.connect(self.import_files)
         self.list.hovered.connect(self._hover)
         self.list.left.connect(self._unhover)
 
-        hint = QLabel("Drop files here, then drag them onto the timeline.\nHover a video to scrub through it.")
+        hint = QLabel("Drop videos, music or images here")
         hint.setObjectName("muted")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint.setStyleSheet("font-size: 12px;")
+        hint.setStyleSheet("font-size: 11px;")
+        hint.setToolTip("Then drag them onto the timeline. Hover a video to scrub through it.")
         hint_box = QFrame()
         hint_box.setObjectName("dropHint")
         hint_layout = QVBoxLayout(hint_box)
-        hint_layout.setContentsMargins(14, 12, 14, 12)
+        hint_layout.setContentsMargins(10, 10, 10, 10)
         hint_layout.addWidget(hint)
+
+        promo = QFrame()
+        promo.setObjectName("promo")
+        promo_col = QVBoxLayout(promo)
+        promo_col.setContentsMargins(12, 12, 12, 12)
+        promo_col.setSpacing(8)
+        promo_title = QLabel("Auto edit on the beat")
+        promo_title.setStyleSheet("font-weight: 700; font-size: 13px;")
+        promo_text = QLabel("Pick clips and a song. CCEditz cuts them to the drums in one click.")
+        promo_text.setWordWrap(True)
+        promo_text.setStyleSheet(f"font-size: 11px; color: {theme.MUTED};")
+        build = QPushButton("Build montage")
+        build.setObjectName("yellow")
+        build.setCursor(Qt.CursorShape.PointingHandCursor)
+        build.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        build.setToolTip("Select clips here (Ctrl + click for several), with analyzed music on the timeline")
+        build.clicked.connect(self.montage_requested.emit)
+        promo_col.addWidget(promo_title)
+        promo_col.addWidget(promo_text)
+        promo_col.addWidget(build)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(12)
         layout.addLayout(top)
-        layout.addLayout(chips)
-        layout.addWidget(self.list, 1)
         layout.addWidget(hint_box)
+        layout.addWidget(self.list, 1)
+        layout.addWidget(promo)
 
         self._thumbnail.connect(self._thumbnail_ready)
         self._scrubbed.connect(self._scrub_ready)
         session.changed.connect(self.refresh)
         self.refresh()
+
+    def set_filter(self, kind: str, title: str = "Media") -> None:
+        """Shows only one kind of file (the Stills and Sounds buttons of the rail), or all of them."""
+        self.heading.setText(title)
+        self._set_filter(kind)
 
     def _set_filter(self, kind: str) -> None:
         self._filter = kind
@@ -165,6 +219,19 @@ class MediaBrowser(QWidget):
         return [a for a in found if a is not None]
 
     # --- importing -------------------------------------------------------------------------------------------
+
+    def dragEnterEvent(self, e) -> None:
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dragMoveEvent(self, e) -> None:
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e) -> None:
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+            self.import_files([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
 
     def import_dialog(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "Import media", str(Path.home() / "Videos"), MEDIA_FILTER)
@@ -195,7 +262,6 @@ class MediaBrowser(QWidget):
             item = QListWidgetItem(asset.name)
             item.setData(Qt.ItemDataRole.UserRole, asset.id)
             item.setToolTip(asset.path if Path(asset.path).exists() else f"{asset.path}\n(file not found)")
-            item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
             if not Path(asset.path).exists():
                 item.setForeground(QColor(theme.DANGER))
             item.setIcon(self._decorate(self._thumbs.get(asset.id) or self._placeholder(asset), asset))
@@ -206,55 +272,66 @@ class MediaBrowser(QWidget):
 
     @staticmethod
     def _placeholder(asset: Asset) -> QPixmap:
-        pixmap = QPixmap(THUMB)
-        pixmap.fill(QColor("#0b3d33") if asset.kind == "audio" else QColor("#0b0b12"))
-        p = QPainter(pixmap)
-        p.setPen(QColor(theme.MUTED))
-        p.setFont(QFont("Segoe UI", 28))
-        p.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "♪" if asset.kind == "audio" else "…")
-        p.end()
+        pixmap = QPixmap(THUMB * 2)
+        pixmap.fill(QColor("#0b3d30") if asset.kind == "audio" else QColor(theme.BG))
+        if asset.kind == "audio":  # a few bars of a waveform
+            p = QPainter(pixmap)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(52, 211, 153, 150))
+            bars = 22
+            for i in range(bars):
+                h = 12 + 44 * abs(math.sin(i * 0.9) * math.cos(i * 0.23))
+                x = 20 + i * (pixmap.width() - 40) / bars
+                p.drawRoundedRect(QRectF(x, pixmap.height() / 2 - h / 2, 4, h), 2, 2)
+            p.end()
         return pixmap
 
     @staticmethod
     def _decorate(base: QPixmap, asset: Asset, fraction: float | None = None) -> QPixmap:
-        """Rounded corners, a kind / BPM badge, the length, and a thin progress bar while scrubbing."""
-        out = QPixmap(base.size())
+        """Rounded corners, the length (bottom right), a BPM badge on analyzed music, a thin progress bar while scrubbing."""
+        ratio = 2
+        w, h = THUMB.width(), THUMB.height()
+        out = QPixmap(THUMB * ratio)
+        out.setDevicePixelRatio(ratio)
         out.fill(Qt.GlobalColor.transparent)
         p = QPainter(out)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        box = QRectF(out.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        box = QRectF(0.5, 0.5, w - 1, h - 1)
         clip = QPainterPath()
-        clip.addRoundedRect(box, 9, 9)
+        clip.addRoundedRect(box, 8, 8)
         p.setClipPath(clip)
-        p.drawPixmap(0, 0, base)
-        small = QFont(theme.MONO_FONT, 7)
-        small.setBold(True)
+        p.drawPixmap(QRectF(0, 0, w, h), base, QRectF(base.rect()))
+        small = QFont(theme.MONO_FONT)
+        small.setPixelSize(10)
+        small.setWeight(QFont.Weight.Medium)
         p.setFont(small)
 
         def pill(text: str, x: float, y: float, anchor_right: bool, fill: QColor, fg: QColor) -> None:
-            w = p.fontMetrics().horizontalAdvance(text) + 12
-            r = QRectF(x - w if anchor_right else x, y, w, 16)
+            tw = p.fontMetrics().horizontalAdvance(text) + 8
+            r = QRectF(x - tw if anchor_right else x, y, tw, 15)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fill)
-            p.drawRoundedRect(r, 5, 5)
+            p.drawRoundedRect(r, 4, 4)
             p.setPen(fg)
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
 
-        black = QColor(0, 0, 0, 178)
+        black = QColor(0, 0, 0, 153)
         if asset.kind == "audio" and asset.bpm:
-            pill(f"{asset.bpm:g} BPM", 6, 6, False, QColor(theme.BEAT), QColor("#111111"))
-        else:
-            pill(asset.kind.upper(), 6, 6, False, black, QColor("white"))
-        if asset.duration:
+            pill(f"{asset.bpm:g} BPM", 5, 4, False, QColor(theme.BEAT), QColor(theme.BEAT_INK))
+        if asset.kind == "image":
+            pill(Path(asset.path).suffix.lstrip(".").upper()[:4] or "IMG", w - 5, h - 19, True, black, QColor("white"))
+        elif asset.duration:
             seconds = round(asset.duration)
-            pill(f"{seconds // 60}:{seconds % 60:02d}", out.width() - 6, out.height() - 22, True, black, QColor("white"))
+            pill(f"{seconds // 60}:{seconds % 60:02d}", w - 5, h - 19, True, black, QColor("white"))
         if fraction is not None:
-            p.fillRect(QRectF(0, out.height() - 3, out.width(), 3), QColor(255, 255, 255, 46))
-            p.fillRect(QRectF(0, out.height() - 3, out.width() * fraction, 3), QColor(theme.ACCENT_HOVER))
+            p.fillRect(QRectF(0, h - 3, w, 3), QColor(255, 255, 255, 46))
+            p.fillRect(QRectF(0, h - 3, w * fraction, 3), QColor(theme.ACCENT_HOVER))
         p.setClipping(False)
         p.setPen(QPen(QColor(theme.LINE), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(box, 9, 9)
+        p.drawRoundedRect(box, 8, 8)
         p.end()
         return out
 
@@ -265,7 +342,7 @@ class MediaBrowser(QWidget):
             loaded = QImage(asset.path)
             image = loaded if not loaded.isNull() else None
         elif asset.kind == "video":
-            width, height = ffmpeg.fit_size(asset.width or 16, asset.height or 9, THUMB.width(), THUMB.height())
+            width, height = ffmpeg.fit_size(asset.width or 16, asset.height or 9, THUMB.width() * 2, THUMB.height() * 2)
             data = ffmpeg.grab_frame(asset.path, min((asset.duration or 0) * 0.1, 1.0), width, height)
             image = to_image(data, width, height) if data else None
         if image is not None:
@@ -277,12 +354,13 @@ class MediaBrowser(QWidget):
 
     @staticmethod
     def _framed(image: QImage) -> QPixmap:
-        """The picture centered on a black thumbnail."""
-        pixmap = QPixmap(THUMB)
+        """The picture filling the thumbnail (cropped at the edges if its shape differs)."""
+        size = THUMB * 2
+        pixmap = QPixmap(size)
         pixmap.fill(QColor("black"))
         p = QPainter(pixmap)
-        scaled = image.scaled(THUMB, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        p.drawImage((THUMB.width() - scaled.width()) // 2, (THUMB.height() - scaled.height()) // 2, scaled)
+        scaled = image.scaled(size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+        p.drawImage((size.width() - scaled.width()) // 2, (size.height() - scaled.height()) // 2, scaled)
         p.end()
         return pixmap
 
@@ -307,7 +385,7 @@ class MediaBrowser(QWidget):
     def _grab_scrub(self, asset: Asset, fraction: float) -> None:
         if self._wanted_scrub.get(asset.id) != fraction:  # the mouse has moved on: skip this one
             return
-        width, height = ffmpeg.fit_size(asset.width or 16, asset.height or 9, THUMB.width(), THUMB.height())
+        width, height = ffmpeg.fit_size(asset.width or 16, asset.height or 9, THUMB.width() * 2, THUMB.height() * 2)
         data = ffmpeg.grab_frame(asset.path, fraction * asset.duration, width, height)
         if data:
             self._scrubbed.emit(asset.id, fraction, to_image(data, width, height))

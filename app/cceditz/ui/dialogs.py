@@ -292,33 +292,164 @@ class CompositionDialog(QDialog):
             self.session.commit("background")
 
 
+EXPORT_STYLE = DIALOG_STYLE + f"""
+QDialog {{ background: {theme.SURFACE}; }}
+QFrame#exportSide {{ background: {theme.BG}; }}
+QPushButton#choice {{ min-width: 0; padding: 9px 0; border-radius: 10px; color: {theme.FG}; }}
+QPushButton#choice:checked {{ background: {theme.ACCENT_SOFT}; border: 1.5px solid {theme.ACCENT}; color: {theme.FG}; font-weight: 600; }}
+QFrame#formatRow {{ background: transparent; border: 1px solid {theme.LINE}; border-radius: 10px; }}
+QFrame#formatRow[checked="true"] {{ background: rgba(124, 108, 255, 0.10); border: 1.5px solid {theme.ACCENT}; }}
+QFrame#formatRow QLabel {{ background: transparent; }}
+QFrame#renderBox {{ background: transparent; border: none; }}
+QProgressBar {{ border: none; background: {theme.LINE}; border-radius: 3px; height: 6px; max-height: 6px; }}
+QProgressBar::chunk {{ border-radius: 3px; background: {theme.ACCENT}; }}
+QPushButton#ghost {{ background: transparent; border: 1px solid {theme.LINE_STRONG}; font-weight: 600; }}
+QPushButton#ghost:hover {{ background: {theme.RAISED}; }}
+"""
+
+
+class _Poster(QWidget):
+    """The frame at the playhead, as a small poster of the video (portrait or landscape)."""
+
+    def __init__(self, image, width: int, height: int) -> None:
+        super().__init__()
+        self.image = image
+        box = 180 if height >= width else 240
+        self.w = box if height >= width else box
+        self.h = round(self.w * height / width)
+        if self.h > 320:
+            self.h, self.w = 320, round(320 * width / height)
+        self.setFixedSize(self.w, self.h)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()), 6, 6)
+        p.setClipPath(path)
+        p.fillRect(self.rect(), QColor("#000000"))
+        if self.image is not None and not self.image.isNull():
+            p.drawImage(QRectF(self.rect()), self.image)
+
+
+class _FormatRow(QFrame):
+    """One way to encode: a radio-like row with the name, what it is good for, and the file type."""
+
+    def __init__(self, name: str, hint: str, ending: str, on_click) -> None:
+        super().__init__()
+        self.setObjectName("formatRow")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._on_click = on_click
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 10, 12, 10)
+        row.setSpacing(10)
+        self.dot = QLabel()
+        self.dot.setFixedSize(16, 16)
+        text = QLabel(f'<span style="font-weight:600">{name}</span> <span style="color:{theme.MUTED}">· {hint}</span>')
+        end = QLabel(ending)
+        end.setObjectName("muted")
+        end.setStyleSheet("font-size: 11px;")
+        row.addWidget(self.dot)
+        row.addWidget(text, 1)
+        row.addWidget(end)
+        self.set_checked(False)
+
+    def set_checked(self, on: bool) -> None:
+        self.setProperty("checked", "true" if on else "false")
+        self.dot.setStyleSheet(f"border-radius: 8px; border: {'5px' if on else '1.5px'} solid {theme.ACCENT if on else theme.LINE_STRONG};"
+                               f"background: {'white' if on else 'transparent'};")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mousePressEvent(self, e) -> None:
+        if self.isEnabled():
+            self._on_click()
+
+
 class ExportDialog(QDialog):
     def __init__(self, session: Session, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.session = session
         self.exporter: Exporter | None = None
         self.setWindowTitle("Export video")
-        self.setMinimumSize(560, 300)
         project = session.project
+        self.setStyleSheet(EXPORT_STYLE)
 
-        self.setStyleSheet(DIALOG_STYLE)
+        # the settings live in these (hidden) boxes; the chips and rows below set them
         self.resolution = QComboBox()
-        for height in sorted({360, 480, 720, 1080, 1440, 2160, project.height}):
+        heights = sorted({720, 1080, 1440, 2160, project.height})
+        for height in heights:
             width = round(height * project.width / project.height / 2) * 2
             self.resolution.addItem(f"{height}p  ({width} × {height})", height)
         self.resolution.setCurrentIndex(self.resolution.findData(project.height))
+        self.resolution.hide()
         self.codec = QComboBox()
-        for name, hint in (("H.264", "H.264 \u00b7 plays everywhere (MP4)"), ("H.265", "H.265 \u00b7 half the size (MP4)"),
-                           ("ProRes", "ProRes 422 HQ \u00b7 a master for other editors (MOV)")):
-            self.codec.addItem(hint, name)
-        self.codec.currentIndexChanged.connect(self._codec_changed)
-        for combo in (self.resolution, self.codec):  # long entries must not make the dialog wider than it needs to be
-            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(14)
-        self.quality = QComboBox()  # kept in step with the segments; not shown
+        formats = (("H.264", "plays everywhere", "MP4"), ("H.265", "about half the size", "MP4"),
+                   ("ProRes", "master for other editors", ".mov"))
+        for name, hint, _ in formats:
+            self.codec.addItem(f"{name} · {hint}", name)
+        self.codec.hide()
+        self.quality = QComboBox()
         self.quality.addItems(QUALITY)
         self.quality.setCurrentText("Balanced")
         self.quality.hide()
+
+        # --- left: what is exported
+        side = QFrame()
+        side.setObjectName("exportSide")
+        side.setFixedWidth(300)
+        side_col = QVBoxLayout(side)
+        side_col.setContentsMargins(28, 28, 28, 28)
+        side_col.setSpacing(14)
+        poster = _Poster(session.player.image(), project.width, project.height)
+        name = QLabel(project.name)
+        name.setStyleSheet("font-weight: 700;")
+        name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        name.setWordWrap(True)
+        seconds = round(project.duration())
+        summary = QLabel(f"{project.width} × {project.height} · {seconds // 60}:{seconds % 60:02d} · {project.fps:g} fps")
+        summary.setObjectName("muted")
+        summary.setStyleSheet("font-size: 12px;")
+        summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        side_col.addWidget(poster, 0, Qt.AlignmentFlag.AlignHCenter)
+        side_col.addWidget(name)
+        side_col.addWidget(summary)
+        side_col.addStretch(1)
+
+        # --- right: how
+        title = QLabel("Export")
+        title.setStyleSheet("font-size: 20px; font-weight: 800;")
+
+        res_row = QGridLayout()
+        res_row.setSpacing(8)
+        res_group = QButtonGroup(self)
+        self.resolution_buttons: list[QPushButton] = []
+        names = {720: "720p", 1080: "1080p", 1440: "1440p", 2160: "4K"}
+        for i, height in enumerate(heights):
+            b = QPushButton(names.get(height, f"{height}p"))
+            b.setObjectName("choice")
+            b.setCheckable(True)
+            b.setChecked(height == project.height)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            width = round(height * project.width / project.height / 2) * 2
+            b.setToolTip(f"{width} × {height}")
+            b.clicked.connect(lambda _=False, h=height: self.resolution.setCurrentIndex(self.resolution.findData(h)))
+            res_group.addButton(b)
+            res_row.addWidget(b, 0, i)
+            res_row.setColumnStretch(i, 1)
+            self.resolution_buttons.append(b)
+
+        self.format_rows: list[_FormatRow] = []
+        format_col = QVBoxLayout()
+        format_col.setSpacing(8)
+        for i, (fname, hint, ending) in enumerate(formats):
+            row = _FormatRow("ProRes 422 HQ" if fname == "ProRes" else fname, hint, ending,
+                             lambda n=i: self.codec.setCurrentIndex(n))
+            format_col.addWidget(row)
+            self.format_rows.append(row)
+        self.codec.currentIndexChanged.connect(self._codec_changed)
 
         segments = QFrame()
         segments.setObjectName("segments")
@@ -327,41 +458,59 @@ class ExportDialog(QDialog):
         seg_row.setSpacing(3)
         self.quality_buttons: list[QPushButton] = []
         seg_group = QButtonGroup(self)
-        for name in QUALITY:
-            b = QPushButton(name)
+        for qname in QUALITY:
+            b = QPushButton(qname)
             b.setObjectName("segment")
             b.setCheckable(True)
-            b.setChecked(name == "Balanced")
+            b.setChecked(qname == "Balanced")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.clicked.connect(lambda _=False, n=name: self.quality.setCurrentText(n))
+            b.clicked.connect(lambda _=False, n=qname: self.quality.setCurrentText(n))
             seg_group.addButton(b)
             seg_row.addWidget(b, 1)
             self.quality_buttons.append(b)
 
-        seconds = round(project.duration())
-        summary = QLabel(f"{project.width}×{project.height} · {project.fps} fps · {seconds // 60}:{seconds % 60:02d}")
-        summary.setObjectName("muted")
-        summary.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 12px;")
-        head = QHBoxLayout()
-        head.addLayout(_title("Export", "Rendered with ffmpeg (H.264, H.265 or ProRes, with AAC sound). Only the work area is exported if you set one."), 1)
-        head.addWidget(summary, 0, Qt.AlignmentFlag.AlignTop)
+        default = Path.home() / "Videos" / f"{project.name}.mp4"
+        self.path_edit = QLineEdit(str(default))
+        self.path_edit.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 12px; padding: 7px 10px; border-radius: 8px;")
+        self.browse_button = QPushButton("Browse…")
+        self.browse_button.clicked.connect(self._browse)
+        save_row = QHBoxLayout()
+        save_row.setSpacing(8)
+        save_row.setContentsMargins(0, 0, 0, 0)
+        save_row.addWidget(self.path_edit, 1)
+        save_row.addWidget(self.browse_button)
+        save_box = QWidget()
+        save_box.setLayout(save_row)
 
+        work_in, work_out = project.work_range() if hasattr(project, "work_range") else (0.0, project.duration())
+        note = QLabel()
+        note.setObjectName("muted")
+        note.setStyleSheet("font-size: 12px;")
+        if project.work_out > project.work_in + 1e-6:
+            note.setText(f"Only the work area is exported ({int(work_in // 60)}:{int(work_in % 60):02d} – "
+                         f"{int(work_out // 60)}:{int(work_out % 60):02d}). Long exports render in parallel.")
+        else:
+            note.setText("Long exports are split into segments and rendered in parallel.")
+        note.setWordWrap(True)
+
+        # progress
         self.status = QLabel("")
         self.status.setObjectName("muted")
         self.status.setStyleSheet("font-size: 12px;")
         self.status.setWordWrap(True)
         self.phase = QLabel("Ready")
-        self.phase.setStyleSheet("font-weight: 600;")
+        self.phase.setStyleSheet("font-size: 12px;")
         self.percent = QLabel("")
-        self.percent.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 22px; font-weight: 500;")
+        self.percent.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 12px; font-weight: 500; color: {theme.ACCENT_HOVER};")
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar.setTextVisible(False)
         render = QFrame()
         render.setObjectName("renderBox")
         render_layout = QVBoxLayout(render)
-        render_layout.setContentsMargins(18, 18, 18, 18)
-        render_layout.setSpacing(14)
+        render_layout.setContentsMargins(0, 0, 0, 0)
+        render_layout.setSpacing(6)
         line = QHBoxLayout()
         line.addWidget(self.phase, 1)
         line.addWidget(self.percent)
@@ -373,8 +522,10 @@ class ExportDialog(QDialog):
         render_layout.addWidget(self.worker_bars)
         self.render_box = render
 
-        self.start_button = QPushButton("Export…")
+        self.start_button = QPushButton("Export video")
         self.start_button.setObjectName("primary")
+        self.start_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.start_button.setStyleSheet("QPushButton#primary { padding: 10px 22px; border-radius: 10px; }")
         self.start_button.clicked.connect(self._start)
         self.cancel_button = QPushButton("Cancel export")
         self.cancel_button.setObjectName("danger")
@@ -383,9 +534,10 @@ class ExportDialog(QDialog):
         self.show_button = QPushButton("Show in folder")
         self.show_button.clicked.connect(self._show)
         self.show_button.hide()
-        self.close_button = QPushButton("Close")
+        self.close_button = QPushButton("Back to edit")
+        self.close_button.setObjectName("ghost")
+        self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_button.clicked.connect(self.reject)
-
         buttons = QHBoxLayout()
         buttons.setSpacing(10)
         buttons.addWidget(self.cancel_button)
@@ -394,38 +546,41 @@ class ExportDialog(QDialog):
         buttons.addWidget(self.close_button)
         buttons.addWidget(self.start_button)
 
-        default = Path.home() / "Videos" / f"{project.name}.mp4"
-        self.path_edit = QLineEdit(str(default))
-        self.path_edit.setStyleSheet(f"font-family: '{theme.MONO_FONT}', Consolas; font-size: 12px;")
-        self.browse_button = QPushButton("Browse…")
-        self.browse_button.clicked.connect(self._browse)
-        save_row = QHBoxLayout()
-        save_row.setSpacing(8)
-        save_row.addWidget(self.path_edit, 1)
-        save_row.addWidget(self.browse_button)
-        save_box = QWidget()
-        save_box.setLayout(save_row)
-        save_row.setContentsMargins(0, 0, 0, 0)
+        res_box = QWidget()
+        res_box.setLayout(res_row)
+        res_row.setContentsMargins(0, 0, 0, 0)
+        fmt_box = QWidget()
+        fmt_box.setLayout(format_col)
+        format_col.setContentsMargins(0, 0, 0, 0)
 
-        options = QHBoxLayout()
-        options.setSpacing(16)
-        options.addLayout(_field("Resolution", self.resolution), 1)
-        options.addLayout(_field("Format", self.codec), 1)
-        options.addLayout(_field("Quality", segments), 1)
+        main = QVBoxLayout()
+        main.setContentsMargins(28, 28, 28, 28)
+        main.setSpacing(18)
+        main.addWidget(title)
+        main.addLayout(_field("Resolution", res_box))
+        main.addLayout(_field("Format", fmt_box))
+        main.addLayout(_field("Quality", segments))
+        main.addLayout(_field("Save to", save_box))
+        main.addWidget(note)
+        main.addWidget(render)
+        main.addStretch(1)
+        main.addLayout(buttons)
 
-        layout = QVBoxLayout(self)
-        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)  # as big as its content needs, also when it grows later
-        layout.setContentsMargins(28, 28, 28, 28)
-        layout.setSpacing(22)
-        layout.addLayout(head)
-        layout.addLayout(options)
-        layout.addLayout(_field("Save to", save_box))
-        layout.addWidget(render)
-        layout.addStretch(1)
-        layout.addLayout(buttons)
+        layout = QHBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(side)
+        layout.addLayout(main, 1)
         self.render_box.hide()
         self._path = ""
-        self.resize(680, max(layout.minimumSize().height(), layout.totalHeightForWidth(680)))  # the full size of its content
+        self._sync_formats()
+        self.setMinimumWidth(880)
+        self.resize(880, max(layout.minimumSize().height(), 560))
+
+    def _sync_formats(self) -> None:
+        for i, row in enumerate(self.format_rows):
+            row.set_checked(i == self.codec.currentIndex())
 
     def _start(self) -> None:
         project = self.session.project
@@ -456,12 +611,13 @@ class ExportDialog(QDialog):
         self.exporter.cancelled.connect(lambda: self._idle("Export cancelled."))
         self._busy(True)
         self.phase.setText("Rendering…")
-        self.status.setText("Long exports are split into segments and drawn by parallel workers.")
+        self.status.setText("")
         self.exporter.start()
 
     def _codec_changed(self) -> None:
         if not hasattr(self, "path_edit"):  # (fires while the dialog is still being built)
             return
+        self._sync_formats()
         ending = CODECS[self.codec.currentData()]
         text = self.path_edit.text().strip()
         if text and Path(text).suffix.lower() in (".mp4", ".mov"):
@@ -486,6 +642,8 @@ class ExportDialog(QDialog):
         self.cancel_button.setVisible(busy)
         self.start_button.setVisible(not busy)
         self.close_button.setEnabled(not busy)
+        for w in self.resolution_buttons + self.format_rows:
+            w.setEnabled(not busy)
         self.resolution.setEnabled(not busy)
         self.quality.setEnabled(not busy)
         self.show_button.hide()
@@ -493,11 +651,12 @@ class ExportDialog(QDialog):
     def _workers(self, values) -> None:
         self.worker_bars.setVisible(len(values) > 1)
         self.worker_bars.set_values(values)
-        self.status.setText(f"Long exports are split into segments and drawn by {len(values)} parallel workers.")
+        done = sum(1 for v in values if v >= 0.999)
+        self.phase.setText(f"Rendering · segment {min(len(values), done + 1)} of {len(values)}")
 
     def _progress(self, fraction: float) -> None:
         self.bar.setValue(int(fraction * 1000))
-        self.percent.setText(f"{round(fraction * 100)}<span style='font-size:13px; color:{theme.MUTED}'> %</span>")
+        self.percent.setText(f"{round(fraction * 100)} %")
 
     def _idle(self, text: str) -> None:
         self.phase.setText("Done" if text.startswith("Saved") else "Stopped")
@@ -518,8 +677,8 @@ class ExportDialog(QDialog):
         QMessageBox.critical(self, "Export", message)
 
     def _show(self) -> None:
-        if os.name == "nt":
-            subprocess.Popen(["explorer", "/select,", os.path.normpath(self._path)])
+        from ..paths import reveal
+        reveal(self._path)
 
     def reject(self) -> None:
         if self.exporter and self.exporter.isRunning():

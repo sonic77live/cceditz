@@ -24,7 +24,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QImage
 
-from . import ffmpeg, remap, speedaudio
+from . import ffmpeg, remap, speedaudio, watermark
 from .compositor import compose
 from .model import Clip, Project
 from .player import Feed
@@ -90,7 +90,9 @@ class FrameRenderer:
                 self.feeds[clip.id] = Feed(clip, asset, project.fps, ffmpeg.layer_size(asset, clip, *self.size), max(0.0, t - clip.start))
             elif t >= clip.end and clip.id in self.feeds:
                 self.feeds.pop(clip.id).stop()
-        return compose(project, t, *self.size, self._frame_for)
+        image = compose(project, t, *self.size, self._frame_for)
+        watermark.draw(image)
+        return image
 
     def close(self) -> None:
         for feed in self.feeds.values():

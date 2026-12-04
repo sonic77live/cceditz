@@ -7,15 +7,13 @@ import os
 import time
 from pathlib import Path
 
+from .paths import app_dir
 from .frames import align_project
 from .model import Project
 
 
 def data_dir() -> Path:
-    base = os.environ.get("APPDATA") or str(Path.home() / ".config")
-    folder = Path(base) / "CCEditz" / "projects"
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
+    return app_dir("projects")
 
 
 def _path(project_id: str) -> Path:

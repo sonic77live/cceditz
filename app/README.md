@@ -1,17 +1,42 @@
 # CCEditz (desktop)
 
-A native video editor. The interface is Qt (PySide6); **all pictures and sound come from your system
-ffmpeg / ffprobe**, which must be installed and on the PATH
-(`winget install Gyan.FFmpeg`, or set `CCEDITZ_FFMPEG` to the folder that contains them).
+A native video editor for Windows and macOS. The interface is Qt (PySide6); **all pictures and sound come from
+ffmpeg / ffprobe**. The downloadable app brings its own; when running from source they must be on the PATH
+(`winget install Gyan.FFmpeg` on Windows, `brew install ffmpeg` on macOS, or set `CCEDITZ_FFMPEG` to their folder).
 
-## Run
+## Download
+
+Get the newest build from the repository's **Releases** page (`/releases/latest`). Every push to `main` builds a new
+one automatically (`.github/workflows/release.yml`).
+
+* **Windows**: `CCEditz-Windows.zip`: unzip it and double-click `install.bat`.
+* **Mac**: `CCEditz-macOS-AppleSilicon.dmg` (M1 and newer) or `CCEditz-macOS-Intel.dmg`: open it and drag CCEditz
+  onto *Applications*. The app is not signed by Apple, so the first time: open it, close the warning, then click
+  *Open Anyway* in *System Settings → Privacy & Security*.
+
+## Run from source
+
+Windows:
 
 ```
-setup.bat        (once: creates .venv and installs PySide6 + numpy)
+setup.bat        (once: creates .venv and installs the libraries)
 CCEditz.bat      (starts the editor)
 ```
 
-or `python -m cceditz` inside the environment.
+macOS / Linux:
+
+```
+./setup.sh       (once)
+./run.sh         (starts the editor)
+```
+
+or `python -m cceditz` inside the environment. Your projects are kept in `%APPDATA%\CCEditz` on Windows and
+`~/Library/Application Support/CCEditz` on macOS (shortened to `%APPDATA%\CCEditz` below).
+
+## Build the Mac app yourself
+
+`./build.sh` makes `dist/CCEditz.app` and `dist/CCEditz.dmg` (on a Mac only). Its ffmpeg must be a static build
+(set `CCEDITZ_FFMPEG`), because Homebrew's ffmpeg needs Homebrew's libraries and would not run on other Macs.
 
 ## Install as a real app (Windows)
 

@@ -20,7 +20,7 @@ def muted(text: str, wrap: bool = False) -> QLabel:
 
 def chip(text: str, handler=None, checked: bool = False, tip: str = "") -> QPushButton:
     """A small pill that is lit when `checked`; with a handler it toggles."""
-    b = QPushButton(text)
+    b = QPushButton(text.replace("&", "&&"))
     b.setObjectName("chip")
     b.setCheckable(True)
     b.setChecked(checked)

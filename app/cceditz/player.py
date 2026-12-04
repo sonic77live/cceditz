@@ -7,6 +7,7 @@ ffmpeg runs in separate processes, so the decoding does not slow down the interf
 
 from __future__ import annotations
 
+import queue
 import threading
 import time as _time
 from collections import OrderedDict
@@ -22,6 +23,7 @@ from .model import Asset, Clip, Project
 
 LOOKAHEAD = 0.6  # seconds before a clip starts that its decoder is started
 PREVIEW_MAX_WIDTH = 960
+ADAPT_SCALES = [1.0, 0.8, 0.65, 0.5, 0.4]  # picture size steps while playing when frames take longer than their time
 
 
 def to_image(data: bytes, width: int, height: int) -> QImage:
@@ -52,7 +54,8 @@ def preview_size(project: Project, quality: str = "Auto") -> tuple[int, int]:
 
 SEEK_SECONDS = 1.0   # file time decoded in one go (a chunk) for a clip that plays backwards or jumps around
 SEEK_BYTES = 80e6    # most memory one chunk may take (a few chunks are kept)
-SEEK_AHEAD = 2       # chunks decoded ahead of the picture in the direction it moves (ffmpeg needs time to start)
+EXPORT_WAIT_TRIES = 120  # extra 1 second waits the export gives a slow decoder before giving up
+SEEK_AHEAD = 2      # chunks decoded ahead of the picture in the direction it moves (ffmpeg needs time to start)
 
 
 class Feed:
@@ -150,7 +153,13 @@ class Feed:
         want = self._wanted(local)
         latest = None
         while self.next_index <= want:
-            data, _ = self.reader.next_frame(block=block)
+            data, finished = self.reader.next_frame(block=block)
+            waited = 0
+            while data is None and block and not finished and waited < EXPORT_WAIT_TRIES:
+                # (the export must not mistake a slow decoder for the end of the file: that would repeat a picture
+                # and then jump)
+                waited += 1
+                data, finished = self.reader.next_frame(block=True)
             if data is None:
                 break  # the decoder is behind (or the file has ended): keep showing the last picture
             latest = data  # frames that are skipped (speed-up) are not converted
@@ -198,6 +207,8 @@ class PreviewEngine(QObject):
         self._size = (0, 0)
         self.quality = "Auto"
         self.ready_count = 0  # grows whenever a new picture arrives (for caching of the rendered image)
+        self.render_lock = threading.RLock()  # playing renders in its own thread; whoever touches the decoders takes this
+        self.adapt = 0  # index into ADAPT_SCALES: how much smaller the picture is drawn because the machine cannot keep up
 
     # --- rendering ----------------------------------------------------------------------------
 
@@ -206,6 +217,7 @@ class PreviewEngine(QObject):
         if quality == self.quality:
             return
         self.quality = quality
+        self.adapt = 0
         self.stop_feeds()
         with self._lock:
             self._cache.clear()
@@ -214,16 +226,18 @@ class PreviewEngine(QObject):
         self._last.clear()
 
     def render(self, project: Project, time: float) -> QImage:
-        self._project = project
-        self._size = preview_size(project, self.quality)
-        if self.playing:
-            # Heavy effect stacks are drawn a little smaller while playing, to keep up with the clock.
-            load = effects.pixel_load(project, time)
-            scale = 1.0 if load <= 2 else 0.75 if load <= 4 else 0.6 if load <= 7 else 0.5
-            if scale < 1.0:
-                self._size = (ffmpeg.even(self._size[0] * scale), ffmpeg.even(self._size[1] * scale))
-            self._manage_feeds(project, time)
-        return compose(project, time, *self._size, self._frame_for)
+        with self.render_lock:
+            self._project = project
+            self._size = preview_size(project, self.quality)
+            if self.playing:
+                # Heavy effect stacks are drawn a little smaller while playing, to keep up with the clock.
+                load = effects.pixel_load(project, time)
+                scale = 1.0 if load <= 2 else 0.75 if load <= 4 else 0.6 if load <= 7 else 0.5
+                scale *= ADAPT_SCALES[self.adapt]  # (and smaller still when the frames still take too long)
+                if scale < 1.0:
+                    self._size = (ffmpeg.even(self._size[0] * scale), ffmpeg.even(self._size[1] * scale))
+                self._manage_feeds(project, time)
+            return compose(project, time, *self._size, self._frame_for)
 
     def _frame_for(self, clip: Clip, local: float) -> QImage | None:
         asset = self._project.asset(clip.asset_id) if self._project else None
@@ -305,9 +319,10 @@ class PreviewEngine(QObject):
             self._feeds.pop(clip_id).stop()
 
     def stop_feeds(self) -> None:
-        for feed in self._feeds.values():
-            feed.stop()
-        self._feeds.clear()
+        with self.render_lock:
+            for feed in self._feeds.values():
+                feed.stop()
+            self._feeds.clear()
 
     def shutdown(self) -> None:
         self.stop_feeds()
@@ -319,11 +334,14 @@ class PreviewEngine(QObject):
 CHUNK = 1024  # sample frames per write (about 23 ms)
 PREROLL = 1.0  # seconds before a clip starts that its sound begins to decode (headroom while 4K pictures decode too)
 START_WAIT = 1.0  # at most this long playback waits for the decoders, so that the first beats are not lost
+QUEUE_CHUNKS = 24  # mixed chunks the mixer thread keeps ready (about half a second)
+PREFILL = 6  # chunks that must be ready before the sound starts
 
 
 class AudioEngine(QObject):
     """Mixes the sound of all clips and plays it. Its position is the playback clock, so picture and
-    sound stay together."""
+    sound stay together. The mixing runs in its own thread, a little ahead of the sound card, so a slow picture
+    (or a busy interface) never makes the sound stutter; the picture adapts to the sound, never the other way round."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -339,6 +357,9 @@ class AudioEngine(QObject):
         self._t0 = 0.0
         self._written = 0
         self._deadline = 0.0
+        self._queue: queue.Queue[bytes] = queue.Queue(maxsize=QUEUE_CHUNKS)
+        self._mixer: threading.Thread | None = None
+        self._halt = threading.Event()
 
     def start(self, project: Project, time: float) -> bool:
         from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
@@ -351,18 +372,47 @@ class AudioEngine(QObject):
         fmt.setChannelCount(ffmpeg.CHANNELS)
         fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
         self._sink = QAudioSink(device, fmt, self)
-        self._sink.setBufferSize(ffmpeg.SAMPLE_RATE * ffmpeg.FRAME_BYTES // 4)  # 250 ms
+        self._sink.setBufferSize(ffmpeg.SAMPLE_RATE * ffmpeg.FRAME_BYTES * 2 // 5)  # 400 ms: rides out a busy interface
         self._project, self._t0, self._written = project, time, 0
         self._deadline = _time.perf_counter() + START_WAIT
+        self._queue = queue.Queue(maxsize=QUEUE_CHUNKS)
+        self._halt = threading.Event()
+        self._mixer = threading.Thread(target=self._mix_loop, args=(project, time, self._halt, self._queue, self._deadline), daemon=True)
         self.active = True  # (the clock stands still at `time` until the sink starts, see `_pump`)
+        self._mixer.start()
         self._timer.start()
-        self._pump()
         return True
+
+    def _mix_loop(self, project: Project, t0: float, halt: threading.Event, out: "queue.Queue[bytes]", deadline: float) -> None:
+        """The mixer thread: waits until the decoders have sound (at most START_WAIT), then mixes chunk after chunk."""
+        try:
+            while not halt.is_set() and not self._ready(project, t0) and _time.perf_counter() < deadline:
+                _time.sleep(0.005)
+        except Exception:
+            pass
+        written = 0
+        silence = bytes(CHUNK * ffmpeg.FRAME_BYTES)
+        while not halt.is_set():
+            try:
+                data = self.mix(project, t0 + written / ffmpeg.SAMPLE_RATE, CHUNK)
+            except Exception:  # (the project changed under the mixer's hands: one silent chunk)
+                data = silence
+            written += CHUNK
+            while not halt.is_set():
+                try:
+                    out.put(data, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
 
     def stop(self) -> None:
         self._timer.stop()
         self.active = False
-        for reader in self._readers.values():
+        self._halt.set()
+        if self._mixer is not None:
+            self._mixer.join(timeout=3)
+            self._mixer = None
+        for reader in list(self._readers.values()):
             reader.stop()
         self._readers.clear()
         if self._sink is not None:
@@ -408,13 +458,16 @@ class AudioEngine(QObject):
     def _pump(self) -> None:
         if self._sink is None:
             return
-        if self._io is None:  # the sound starts when the decoders have something, so it starts on time
-            if not self._ready(self._project, self._t0) and _time.perf_counter() < self._deadline:
+        if self._io is None:  # the sound starts when the mixer has a head start, so it starts on time
+            if self._queue.qsize() < PREFILL:
                 return
             self._io = self._sink.start()
         while self._io is not None and self._sink.bytesFree() >= CHUNK * ffmpeg.FRAME_BYTES:
-            t = self._t0 + self._written / ffmpeg.SAMPLE_RATE
-            self._io.write(self.mix(self._project, t, CHUNK))
+            try:
+                data = self._queue.get_nowait()
+            except queue.Empty:
+                break  # (the mixer is behind: nothing is written, the sound card waits, and the clock waits with it)
+            self._io.write(data)
             self._written += CHUNK
 
     def mix(self, project: Project, t: float, frames: int) -> bytes:
@@ -480,6 +533,13 @@ class Player(QObject):
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(8)
         self._timer.timeout.connect(self._tick)
+        # The picture is drawn in its own thread, so a slow frame never blocks the interface or the sound. It always draws
+        # the moment the clock shows now and skips what it cannot make in time: the frame rate drops, nothing lags.
+        self._render_thread: threading.Thread | None = None
+        self._render_halt = threading.Event()
+        self._render_wake = threading.Event()
+        self._anchor = (0.0, 0.0)  # (clock time, wall time) of the last tick
+        self._latest: QImage | None = None
 
     # --- control --------------------------------------------------------------------------------
 
@@ -544,6 +604,7 @@ class Player(QObject):
         if not self.playing:
             return
         self.playing = False
+        self._stop_renderer()
         self.engine.playing = False
         self._timer.stop()
         self.audio.stop()
@@ -555,6 +616,7 @@ class Player(QObject):
 
     def shutdown(self) -> None:
         self.playing = False
+        self._stop_renderer()
         self._timer.stop()
         self.audio.stop()
         self.engine.shutdown()
@@ -564,10 +626,66 @@ class Player(QObject):
     def _begin(self, time: float) -> None:
         self._t0, self._wall_start = time, _time.perf_counter()
         self._last_frame = -1
+        self._anchor = (time, self._wall_start)
+        self._latest = self._cache_image  # (what is on screen stays until the first new picture is ready)
         self.audio.start(self.project, time)
         self._timer.start()
+        self._start_renderer()
+
+    def _start_renderer(self) -> None:
+        self._stop_renderer()
+        self._render_halt = threading.Event()
+        self._render_thread = threading.Thread(target=self._render_loop, args=(self._render_halt,), daemon=True)
+        self._render_thread.start()
+
+    def _stop_renderer(self) -> None:
+        self._render_halt.set()
+        self._render_wake.set()
+        thread, self._render_thread = self._render_thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=10)
+
+    def _render_loop(self, halt: threading.Event) -> None:
+        last = -1
+        average = 0.0  # moving average of the time one picture takes (seconds)
+        settle = 0  # frames to wait before the size is changed again
+        while not halt.is_set():
+            self._render_wake.wait(0.05)
+            self._render_wake.clear()
+            if halt.is_set():
+                break
+            fps = self.project.fps
+            clock, wall = self._anchor
+            # (the interface thread sets the anchor every few milliseconds; if it is busy, the clock is carried on from it)
+            now = min(clock + max(0.0, _time.perf_counter() - wall), clock + 0.25)
+            now = min(now, self.play_range()[1])
+            frame = int(now * fps)
+            if frame == last:
+                continue
+            started = _time.perf_counter()
+            try:
+                image = self.engine.render(self.project, now)
+            except Exception:  # (the project changed while drawing: the next frame is drawn from the new state)
+                continue
+            if halt.is_set():
+                break
+            last = frame
+            self._latest = image
+            self.picture_changed.emit()
+            took = _time.perf_counter() - started
+            average = took if average == 0 else average * 0.7 + took * 0.3
+            settle = max(0, settle - 1)
+            budget = 1.0 / fps
+            if settle == 0:
+                if average > budget * 0.9 and self.engine.adapt < len(ADAPT_SCALES) - 1:
+                    self.engine.adapt += 1  # too slow: draw smaller
+                    settle, average = 12, 0.0
+                elif average < budget * 0.35 and self.engine.adapt > 0:
+                    self.engine.adapt -= 1  # plenty of time: draw bigger again
+                    settle, average = 45, 0.0
 
     def _restart(self, time: float) -> None:
+        self._stop_renderer()
         self.audio.stop()
         self.engine.stop_feeds()
         self._begin(time)
@@ -583,11 +701,12 @@ class Player(QObject):
         if self.time >= duration:
             self.pause()
             return
+        self._anchor = (self.time, _time.perf_counter())
         frame = int(self.time * self.project.fps)
         if frame != self._last_frame:  # the clock is polled often, but a new picture is needed once per frame
             self._last_frame = frame
             self.time_changed.emit(self.time)
-            self.picture_changed.emit()
+            self._render_wake.set()
 
     def _picture_arrived(self) -> None:
         if not self.playing:
@@ -596,7 +715,9 @@ class Player(QObject):
     def image(self) -> QImage:
         """The picture of the composition at the current time."""
         if self.playing:
-            return self._remember(None, self.engine.render(self.project, self.time))
+            if self._latest is None:  # (the first picture: do not wait for the thread)
+                self._latest = self.engine.render(self.project, self.time)
+            return self._remember(None, self._latest)
         key = (round(self.time * self.project.fps), self._version, self.engine.ready_count)
         if key == self._cache_key and self._cache_image is not None:
             return self._cache_image

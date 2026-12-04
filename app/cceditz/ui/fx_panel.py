@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from time import perf_counter as _clock
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu,
@@ -198,7 +199,8 @@ class FXPanel(QWidget):
 
         for signal in (session.changed, session.selection_changed):
             signal.connect(self.refresh)
-        session.player.time_changed.connect(self._sync_amount)
+        self._time_synced = 0.0
+        session.player.time_changed.connect(self._on_time)
         self.refresh()
 
     # --- menus --------------------------------------------------------------------------------------------------------
@@ -300,6 +302,14 @@ class FXPanel(QWidget):
         self.amount_prev.setEnabled(an.neighbour_key(prop, local, -1) is not None)
         self.amount_next.setEnabled(an.neighbour_key(prop, local, 1) is not None)
         self.amount_note.setText(f"{len(effect.keys)} keyframe{'s' if len(effect.keys) != 1 else ''}" if animated else "")
+
+    def _on_time(self, *_args) -> None:
+        if self.session.player.playing:  # (a few times a second while playing, and not at all when hidden)
+            now = _clock()
+            if not self.isVisible() or now - self._time_synced < 0.12:
+                return
+            self._time_synced = now
+        self._sync_amount()
 
     def _sync_amount(self, *_args) -> None:
         effect = self._current()

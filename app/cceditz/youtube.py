@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from .paths import app_dir
 from . import ffmpeg
 
 VIDEO_FORMAT = ("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b")
@@ -41,10 +42,7 @@ class Result:
 
 
 def download_dir() -> Path:
-    base = os.environ.get("APPDATA") or str(Path.home() / ".config")
-    folder = Path(base) / "CCEditz" / "downloads"
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
+    return app_dir("downloads")
 
 
 def _yt_dlp():

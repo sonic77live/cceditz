@@ -21,6 +21,7 @@ import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage
 
+from .paths import app_dir
 from .model import Asset, Project, new_id
 from .stills import stills_dir
 
@@ -38,10 +39,7 @@ DEFAULTS = {"method": "ai", "model": "Balanced", "cutoff": 0.5, "softness": 0.15
 
 
 def models_dir() -> Path:
-    base = os.environ.get("APPDATA") or str(Path.home() / ".config")
-    folder = Path(base) / "CCEditz" / "models"
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
+    return app_dir("models")
 
 
 def model_path(label: str) -> Path:

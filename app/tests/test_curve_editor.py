@@ -44,7 +44,7 @@ class CurveEditorTests(unittest.TestCase):
         QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, target)
         self.assertAlmostEqual(canvas.points[0], 0.9, delta=0.03)
         self.assertAlmostEqual(canvas.points[1], 0.0, delta=0.05)
-        self.assertIn("bezier:0.9", dialog.spec()[:12])
+        self.assertAlmostEqual(float(dialog.spec().split(":")[1].split(",")[0]), 0.9, delta=0.03)  # (to the pixel)
         # the second handle too, and overshoot beyond 1 is possible
         start = canvas.to_widget(canvas.points[2], canvas.points[3]).toPoint()
         target = canvas.to_widget(0.5, 1.5).toPoint()
