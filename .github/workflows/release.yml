@@ -94,6 +94,9 @@ jobs:
           ffmpeg-dl/ffmpeg -version | head -1
           echo "CCEDITZ_FFMPEG=$PWD/ffmpeg-dl" >> "$GITHUB_ENV"
 
+      - name: Stamp the version
+        run: echo "VERSION = \"${TAG#v}\"" > cceditz/version.py && cat cceditz/version.py
+
       - name: Build
         run: python tools/build.py
 
@@ -103,6 +106,7 @@ jobs:
           mkdir -p pkg/dist
           cp -r dist/CCEditz pkg/dist/
           cp -r installer install.bat pkg/
+          sed -i "s/-Desktop/-Desktop -Version ${TAG#v}/" pkg/install.bat
           cd pkg && 7z a -tzip -mx=5 "../${{ matrix.asset }}" . > /dev/null
 
       - name: Package (macOS)

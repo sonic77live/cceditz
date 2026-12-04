@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import ffmpeg
+from . import updates
 from .paths import FFMPEG_HINT
+from .ui.job import Job
 from .ui.editor import EditorWindow, LogoTile
 from .ui.projects import ProjectsWindow
 from .ui.theme import apply_theme
+from .version import VERSION
 
 
 def main() -> int:
@@ -23,6 +27,7 @@ def main() -> int:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CCEditz.Editor")
     app = QApplication(sys.argv)
     app.setApplicationName("CCEditz")
+    app.setApplicationVersion(VERSION)
     apply_theme(app)
     app.setWindowIcon(QIcon(LogoTile(256).grab()))
 
@@ -48,8 +53,28 @@ def main() -> int:
         editor.show()
 
     projects.open_project.connect(open_project)
+    if updates.parse(VERSION):
+        projects.setWindowTitle(f"CCEditz {VERSION}")
     projects.show()
+    checker = Job(lambda report: updates.check())  # in the background, so a slow network never holds up the start
+    checker.done.connect(lambda release: release and offer_update(QApplication.activeWindow() or projects, release))
+    checker.start()
     return app.exec()
+
+
+def offer_update(parent, release: dict) -> None:
+    """Tells about a newer version; "Download" opens its GitHub page (installing it keeps all projects)."""
+    box = QMessageBox(parent)
+    box.setWindowTitle("Update available")
+    box.setIcon(QMessageBox.Icon.Information)
+    box.setText(f"CCEditz {release['version']} is available. You have {VERSION}.")
+    box.setInformativeText("Download it and install it over this version. Your projects are kept.")
+    download = box.addButton("Download", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(download)
+    box.exec()
+    if box.clickedButton() is download:
+        QDesktopServices.openUrl(QUrl(release["url"]))
 
 
 if __name__ == "__main__":
