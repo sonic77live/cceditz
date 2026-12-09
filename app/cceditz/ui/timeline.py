@@ -218,8 +218,9 @@ class TimelineCanvas(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        quiet = self._drag is None and self.band is None and not self.ghost and self.snap_line is None
-        if self.session.player.playing and quiet:
+        scrubbing = self._drag is not None and self._drag.kind == "scrub"
+        quiet = (self._drag is None or scrubbing) and self.band is None and not self.ghost and self.snap_line is None
+        if (self.session.player.playing or scrubbing) and quiet:
             ratio = self.devicePixelRatioF()
             key = (self.width(), self.height(), self.scroll_x, self.scroll_y, self.pps, ratio)
             if self._still is None or self._still_key != key:
@@ -598,6 +599,7 @@ class TimelineCanvas(QWidget):
         x, y = e.position().x(), e.position().y()
         if y < RULER_H:
             self._drag = _Drag("scrub")
+            self.session.player.scrubbing = True
             self.session.player.seek(self._frame(self.time_at(x)))
             return
 
@@ -645,8 +647,10 @@ class TimelineCanvas(QWidget):
         x, y = e.position().x(), e.position().y()
         if self._drag is None:
             hit = self._clip_at(x, y)
-            self.setCursor(Qt.CursorShape.SizeHorCursor if hit and hit[1] != "move" or self._key_at(x, y) is not None
-                           else Qt.CursorShape.ArrowCursor)
+            shape = (Qt.CursorShape.SizeHorCursor if hit and hit[1] != "move" or self._key_at(x, y) is not None
+                     else Qt.CursorShape.ArrowCursor)
+            if self.cursor().shape() != shape:
+                self.setCursor(shape)
             return
         drag = self._drag
         if drag.kind == "scrub":
@@ -675,6 +679,10 @@ class TimelineCanvas(QWidget):
 
     def mouseReleaseEvent(self, e) -> None:
         drag, self._drag = self._drag, None
+        if drag is not None and drag.kind == "scrub":
+            player = self.session.player
+            player.scrubbing = False
+            player.time_changed.emit(player.time)  # (the panels show the values where the playhead was let go)
         self.snap_line = None
         self.band = None
         if drag is not None and drag.kind == "move" and len(drag.group) > 1 and not drag.moved:

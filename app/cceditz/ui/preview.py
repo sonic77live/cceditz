@@ -122,13 +122,17 @@ class PreviewWidget(QWidget):
         mask_geo = self.mask_geometry()
         if mask_geo is not None:
             hit = gizmo.mask_hit(mask_geo, point, 1 / scale)
-            self.setCursor({"move": Qt.CursorShape.SizeAllCursor, "corner": Qt.CursorShape.SizeFDiagCursor,
-                            "vertex": Qt.CursorShape.PointingHandCursor}.get(hit[0] if hit else None, Qt.CursorShape.ArrowCursor))
+            self._set_shape({"move": Qt.CursorShape.SizeAllCursor, "corner": Qt.CursorShape.SizeFDiagCursor,
+                             "vertex": Qt.CursorShape.PointingHandCursor}.get(hit[0] if hit else None, Qt.CursorShape.ArrowCursor))
             return
         geo = self.geometry()
         mode = gizmo.hit_test(geo, point, 1 / scale, bool(e.modifiers() & Qt.KeyboardModifier.AltModifier)) if geo else None
-        self.setCursor({"move": Qt.CursorShape.SizeAllCursor, "scale": Qt.CursorShape.SizeFDiagCursor,
-                        "rotate": Qt.CursorShape.CrossCursor, "anchor": Qt.CursorShape.PointingHandCursor}.get(mode, Qt.CursorShape.ArrowCursor))
+        self._set_shape({"move": Qt.CursorShape.SizeAllCursor, "scale": Qt.CursorShape.SizeFDiagCursor,
+                         "rotate": Qt.CursorShape.CrossCursor, "anchor": Qt.CursorShape.PointingHandCursor}.get(mode, Qt.CursorShape.ArrowCursor))
+
+    def _set_shape(self, shape) -> None:
+        if self.cursor().shape() != shape:
+            self.setCursor(shape)
 
     def mouseReleaseEvent(self, e) -> None:
         drag, self._drag = self._drag, None

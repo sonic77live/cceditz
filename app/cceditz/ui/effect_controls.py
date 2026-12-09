@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from time import perf_counter as _clock
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QSlider, QToolButton,
                                QVBoxLayout, QWidget)
 
@@ -255,6 +255,8 @@ class EffectControls(QWidget):
         for signal in (session.changed, session.live_changed, session.selection_changed):
             signal.connect(self.refresh)
         self._time_refreshed = 0.0
+        self._late = QTimer(self, singleShot=True, interval=60)  # the last refresh after a burst of playhead moves
+        self._late.timeout.connect(self._on_time)
         session.player.time_changed.connect(self._on_time)
         self.refresh()
 
@@ -787,11 +789,14 @@ class EffectControls(QWidget):
     def _on_time(self, *_args) -> None:
         """The playhead moved: show the values at the new time. While playing this is limited to a few times a second
         (and skipped when the panel is hidden), so the panel does not take time from the sound and the picture."""
+        now = _clock()
         if self.session.player.playing:
-            now = _clock()
             if not self.isVisible() or now - self._time_refreshed < 0.12:
                 return
-            self._time_refreshed = now
+        elif self.session.player.scrubbing and now - self._time_refreshed < 0.05:  # scrubbing: rebuilding the rows on every mouse move makes it lag
+            self._late.start()
+            return
+        self._time_refreshed = now
         self.refresh()
 
     def showEvent(self, event) -> None:

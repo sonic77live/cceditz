@@ -200,6 +200,7 @@ class PreviewEngine(QObject):
         self._last: dict[str, QImage] = {}  # the most recent picture of every clip (avoids flicker)
         self._cache: OrderedDict[tuple, QImage] = OrderedDict()
         self._pending: set[tuple] = set()
+        self._wanted: dict[tuple, tuple] = {}  # (file, size) -> the newest picture asked for (stale requests are skipped)
         self._images: dict[tuple, QImage] = {}
         self._pool = ThreadPoolExecutor(max_workers=2)
         self._lock = threading.Lock()  # guards _cache and _pending, which worker threads also use
@@ -281,6 +282,7 @@ class PreviewEngine(QObject):
             if picture is not None:
                 self._cache.move_to_end(key)
                 return picture
+            self._wanted[(asset.path, *size)] = key
             if key in self._pending:
                 return None
             self._pending.add(key)
@@ -288,6 +290,10 @@ class PreviewEngine(QObject):
         return None
 
     def _load_still(self, key: tuple, path: str, source_time: float, size: tuple[int, int]) -> None:
+        with self._lock:
+            if self._wanted.get((path, *size)) != key:  # the playhead has moved on while this waited: skip it, so
+                self._pending.discard(key)               # scrubbing never queues up dozens of decodes behind the mouse
+                return
         try:
             data = ffmpeg.grab_frame(path, source_time, *size)
         except Exception:
@@ -523,6 +529,7 @@ class Player(QObject):
         self.audio = AudioEngine()
         self.time = 0.0
         self.playing = False
+        self.scrubbing = False  # the playhead is being dragged in the timeline (panels refresh less often then)
         self._version = 0
         self._cache_key = None
         self._cache_image: QImage | None = None
@@ -576,7 +583,10 @@ class Player(QObject):
                 self.play()
 
     def seek(self, time: float) -> None:
-        self.time = max(0.0, time)
+        time = max(0.0, time)
+        if not self.playing and time == self.time:
+            return  # (scrubbing within one frame: nothing to redraw)
+        self.time = time
         if self.playing:
             self._restart(self.time)
         self.time_changed.emit(self.time)
